@@ -35,6 +35,8 @@ All measurements taken in BIOS performance mode, ub=4096, with memory compaction
 
 Prefill performance measured with `llama-bench -p N -n 0 -ub 4096 -b 4096 -fa 1`.
 
+![Prefill speed](docs/hon6/img/h6_prefill.png)
+
 ### Generation Performance
 
 - llama-bench baseline (tg128): 49.9 tok/s
@@ -45,9 +47,21 @@ Prefill performance measured with `llama-bench -p N -n 0 -ub 4096 -b 4096 -fa 1`
 
 Measured peak read bandwidth ~212GB/s (sequential), matrix-multiply-vector on large matrices 216~227GB/s, 1MB-scale small matrices 88~138GB/s. Per-token read is ~2.19GB, theoretical limit ~97 tok/s, hon6t achieves ~81%.
 
+![Decode speed vs bandwidth ceiling](docs/hon6/img/h6_decode.png)
+
+![Measured bandwidth by matrix size](docs/hon6/img/h6_bw.png)
+
 ### Quality
 
 Perplexity: 8.8137 at 16K context, 10.6610 at 64K context. Each optimization was A/B tested on/off: perplexity is bit-identical or within measurement noise.
+
+## Experiment Log
+
+Every attempt (including the ones that did not help), pitfalls and full experimental data: [docs/hon6/experiments.en.md](docs/hon6/experiments.en.md). Charts are labeled in Chinese.
+
+![512K prefill time breakdown](docs/hon6/img/h6_prof.png)
+
+![Effect of memory fragmentation](docs/hon6/img/h6_frag.png)
 
 ## Environment Requirements
 

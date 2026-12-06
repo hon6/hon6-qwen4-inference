@@ -35,6 +35,8 @@ hon6 是基于 llama.cpp 的分支，针对 AMD Ryzen AI Max+ 395（Strix Halo�
 
 读入性能使用命令 `llama-bench -p N -n 0 -ub 4096 -b 4096 -fa 1` 测量。
 
+![读入速度](docs/hon6/img/h6_prefill.png)
+
 ### 生成性能
 
 - 原版 llama-bench tg128：49.9 tok/s
@@ -45,9 +47,21 @@ hon6 是基于 llama.cpp 的分支，针对 AMD Ryzen AI Max+ 395（Strix Halo�
 
 实测读带宽峰值约 212GB/s（连续读），矩阵乘向量大矩阵 216~227GB/s，1MB 级小矩阵 88~138GB/s。每 token 读约 2.19GB，理论上限约 97 tok/s，hon6t 达到约 81%。
 
+![生成速度与带宽上限](docs/hon6/img/h6_decode.png)
+
+![不同大小矩阵的实测带宽](docs/hon6/img/h6_bw.png)
+
 ### 质量
 
 PPL：16K 上下文 8.8137，64K 上下文 10.6610。每项优化开/关前后对比，PPL 逐位一致或在测量噪声内。
+
+## 实验记录
+
+所有尝试（包括没用的）、踩过的坑和完整实验数据见 [docs/hon6/experiments.md](docs/hon6/experiments.md)。
+
+![512K 读入时间分布](docs/hon6/img/h6_prof.png)
+
+![内存碎片的影响](docs/hon6/img/h6_frag.png)
 
 ## 环境要求
 
