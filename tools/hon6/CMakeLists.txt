@@ -1,0 +1,16 @@
+# hon6：千问4 专用推理引擎（HIP）
+enable_language(HIP)
+set(TARGET hon6)
+add_executable(${TARGET} hon6.cpp)
+set_source_files_properties(hon6.cpp PROPERTIES LANGUAGE HIP)
+target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/ggml/src)
+target_link_libraries(${TARGET} PRIVATE llama ggml ggml-base)
+target_compile_features(${TARGET} PRIVATE cxx_std_17)
+set_target_properties(${TARGET} PROPERTIES HIP_ARCHITECTURES gfx1151)
+
+add_executable(hon6t hon6t.cpp)
+set_source_files_properties(hon6t.cpp PROPERTIES LANGUAGE HIP)
+target_include_directories(hon6t PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/ggml/src)
+target_link_libraries(hon6t PRIVATE llama ggml ggml-base)
+target_compile_features(hon6t PRIVATE cxx_std_17)
+set_target_properties(hon6t PROPERTIES HIP_ARCHITECTURES gfx1151)

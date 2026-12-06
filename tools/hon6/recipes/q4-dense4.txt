@@ -1,0 +1,17 @@
+ffn_gate_exps=q5_K
+ffn_up_exps=q5_K
+ffn_down_exps=q6_K
+attn_qkv_gate=q4_K
+ssm_out=q4_K
+attn_q=q4_K
+attn_output=q4_K
+attn_k=q5_K
+attn_v=q5_K
+hc_attn_up=q4_K
+hc_ffn_up=q4_K
+hc_attn_down_inject=q4_K
+hc_ffn_down_inject=q4_K
+ffn_gate_shexp=q4_K
+ffn_up_shexp=q4_K
+ffn_down_shexp=q4_K
+per_layer_token_embd=q8_0
