@@ -278,3 +278,36 @@ BIOS performance mode, ubatch 4096, memory compacted before measurement, same mo
 | 512K | not tested | 2015~2047 |
 
 Decode: original 49.9; hon6t no draft 79; MTP 1 draft ~94 (long Chinese text). PPL 16K 8.8137, 64K 10.6610.
+
+## 12. Same-machine comparison with gufo 0.40 (2026-12-06)
+
+Motivation: a reader reported gufo + Q4_K_XL prefill at 3300+. gufo 0.40.0 (official Docker image, `gufo bench`) and hon6 were measured on the same machine on the same day, BIOS performance mode, memory compacted, no other GPU processes, average of 3 runs. Model: unsloth UD-Q4_K_XL for both; hon6 also with dense4.
+
+Prefill (tok/s):
+
+| Context | gufo · Q4_K_XL | hon6 · Q4_K_XL |
+|---|---|---|
+| 4K | 3163 | 2707 |
+| 32K | 3226 | 2453 |
+| 128K | 2979 | 2281 |
+
+hon6 · dense4: 2450 / 2541 / 2358. gufo prefill is 17%~32% faster and barely drops at 128K.
+
+Decode (tok/s):
+
+| Setup | Speed |
+|---|---|
+| hon6t · dense4 · MTP 1 draft | 103.6 |
+| hon6t · dense4 | 79.6 |
+| gufo · Q4_K_XL · MTP (--mtp-model Q8_0) | 73.1 |
+| gufo · Q4_K_XL | 58.1 |
+| hon6t · Q4_K_XL | 50.6 |
+
+- On the same Q4_K_XL file gufo decodes faster: Q4_K_XL stores dense layers as Q8_0, and hon6t only has fast paths for the dense4 formats.
+- hon6t with MTP on Q4_K_XL accepts 0 drafts (known issue).
+- Prompts differ between the two decode tests (gufo bench built-in / a Chinese prompt for hon6t); draft numbers are indicative only.
+- Next steps: borrow gufo's per-expert grouped GEMM reading quantized weights directly and 256-token tiles for prefill; Q8_0 dense support in hon6t; fix MTP on Q4_K_XL.
+
+![](img/vs_prefill.png)
+
+![](img/vs_decode.png)

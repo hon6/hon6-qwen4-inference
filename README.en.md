@@ -57,6 +57,8 @@ Perplexity: 8.8137 at 16K context, 10.6610 at 64K context. Each optimization was
 
 ## Experiment Log
 
+**Same-machine comparison with gufo 0.40** (2026-12-06): gufo prefill is 17%~32% faster (Q4_K_XL: gufo 3163/3226/2979 vs hon6 2707/2453/2281 at 4K/32K/128K); hon6t + dense4 decodes faster (79.6, MTP 103.6; gufo 58.1, MTP 73.1), while on the same Q4_K_XL file gufo is faster. See section 12 of the experiment log.
+
 Every attempt (including the ones that did not help), pitfalls and full experimental data: [docs/hon6/experiments.en.md](docs/hon6/experiments.en.md). Charts are labeled in Chinese.
 
 ![512K prefill time breakdown](docs/hon6/img/h6_prof.png)

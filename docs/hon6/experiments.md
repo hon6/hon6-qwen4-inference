@@ -278,3 +278,36 @@ BIOS 性能模式，ubatch 4096，测前整理内存，同一模型文件：
 | 512K | 未测 | 2015~2047 |
 
 生成：原版 49.9；hon6t 不带草稿 79；MTP 1 草稿约 94（中文长文）。PPL 16K 8.8137、64K 10.6610。
+
+## 12. 与 gufo 0.40 同机对比（2026-12-06）
+
+起因：读者反馈 gufo + Q4_K_XL 读入能到 3300+。gufo 0.40.0（官方 Docker 镜像，`gufo bench`）与 hon6 同机同日测，BIOS 性能模式，测前整理内存、确认显卡无其他进程，每项 3 次取平均。模型：unsloth UD-Q4_K_XL（两边都用），hon6 另测 dense4。
+
+读入（tok/s）：
+
+| 上下文 | gufo · Q4_K_XL | hon6 · Q4_K_XL |
+|---|---|---|
+| 4K | 3163 | 2707 |
+| 32K | 3226 | 2453 |
+| 128K | 2979 | 2281 |
+
+hon6 · dense4：2450 / 2541 / 2358。gufo 读入快 17%~32%，且到 128K 几乎不掉。
+
+生成（tok/s）：
+
+| 组合 | 速度 |
+|---|---|
+| hon6t · dense4 · MTP 1 草稿 | 103.6 |
+| hon6t · dense4 | 79.6 |
+| gufo · Q4_K_XL · MTP（--mtp-model Q8_0） | 73.1 |
+| gufo · Q4_K_XL | 58.1 |
+| hon6t · Q4_K_XL | 50.6 |
+
+- 同一份 Q4_K_XL 上 gufo 生成更快：Q4_K_XL 的稠密层是 Q8_0，hon6t 只给 dense4 的格式写了快速路径。
+- hon6t 在 Q4_K_XL 上开 MTP 草稿接受率为 0（已知问题）。
+- 两边生成用的提示词不同（gufo bench 自带 / hon6t 一段中文），开草稿的数字只能粗看。
+- 改进方向：读入参考 gufo 的按专家分组直读量化权重 GEMM 和 256 token 分块；hon6t 支持 Q8_0 稠密层；修 Q4_K_XL 上的 MTP。
+
+![](img/vs_prefill.png)
+
+![](img/vs_decode.png)

@@ -57,6 +57,8 @@ PPL：16K 上下文 8.8137，64K 上下文 10.6610。每项优化开/关前后�
 
 ## 实验记录
 
+**与 gufo 0.40 的同机对比**（2026-12-06）：读入 gufo 快 17%~32%（Q4_K_XL：gufo 3163/3226/2979 vs hon6 2707/2453/2281，4K/32K/128K）；生成 hon6t + dense4 更快（79.6，MTP 103.6；gufo 58.1，MTP 73.1），同一份 Q4_K_XL 上 gufo 更快。详见实验记录第 12 节。
+
 所有尝试（包括没用的）、踩过的坑和完整实验数据见 [docs/hon6/experiments.md](docs/hon6/experiments.md)。
 
 ![512K 读入时间分布](docs/hon6/img/h6_prof.png)
