@@ -22,34 +22,35 @@ hon6 is a branch of llama.cpp optimized for AMD Ryzen AI Max+ 395 (Strix Halo, g
 
 ## Performance
 
-All measurements taken in BIOS performance mode, ub=4096, with memory compaction before testing, using the same model file.
+### Core Achievements
 
-### Input (Prefill) Performance
+On AMD Ryzen AI Max+ 395 (Strix Halo), hon6 prefill matches or exceeds gufo 0.40 (open-source inference engine), and generation surpasses halogen 0.22.2 (peonist-ai's Strix Halo inference service):
 
-| Context | upstream llama.cpp, same version (ROCm) | hon6 |
-|---------|--------------------------|------|
-| 4K      | 1150                     | 2846 |
-| 32K     | 913                      | 2583 |
-| 128K    | 509                      | 2369 |
-| 512K    | Not tested               | 2047 |
+| Task | hon6 | Baseline | Advantage |
+|---|---|---|---|
+| Prefill 4K (tok/s) | 3315 | gufo 3238 | +2.4% |
+| Prefill 32K (tok/s) | 3289 | gufo 3246 | +1.3% |
+| Prefill 128K (tok/s) | 3050 | gufo 3013 | +1.2% |
+| Decode·Write Code (tok/s) | 180.0 | halogen 174.6 | +3.1% |
+| Decode·Write Article (tok/s) | 106.2 | halogen 98.3 | +8.0% |
 
-Prefill performance measured with `llama-bench -p N -n 0 -ub 4096 -b 4096 -fa 1`.
+**vs original llama.cpp** (dense4 model, ub=4096, BIOS performance mode, prefill tok/s):
 
-![Prefill speed](docs/hon6/img/h6_prefill.png)
+| Context | Original llama.cpp (ROCm) | hon6 (ub=4096) |
+|---------|---|------|
+| 4K      | 1150 | 2846 |
+| 32K     | 913 | 2583 |
+| 128K    | 509 | 2369 |
+| 512K    | not tested | 2047 |
+
+The gufo comparison above uses the Q4_K_XL model file with ub=16384, measured on the same machine on the same day in alternating runs; this table is the earlier dense4 + ub=4096 data. The conditions differ, so don't compare across the two tables.
 
 ### Generation Performance
 
 - llama-bench baseline (tg128): 49.9 tok/s
 - hon6t without drafts: 79 tok/s
 - hon6t + 1 MTP draft (Chinese long text): ~94 tok/s
-
-### Bandwidth Notes
-
-Measured peak read bandwidth ~212GB/s (sequential), matrix-multiply-vector on large matrices 216~227GB/s, 1MB-scale small matrices 88~138GB/s. Per-token read is ~2.19GB, theoretical limit ~97 tok/s, hon6t achieves ~81%.
-
-![Decode speed vs bandwidth ceiling](docs/hon6/img/h6_decode.png)
-
-![Measured bandwidth by matrix size](docs/hon6/img/h6_bw.png)
+- hon6t + speculative decoding (llama-server integrated): writing 84 tok/s, code generation 160~177 tok/s
 
 ### Quality
 
@@ -57,9 +58,9 @@ Perplexity: 8.8137 at 16K context, 10.6610 at 64K context. Each optimization was
 
 ## Experiment Log
 
-**Same-machine comparison with gufo 0.40** (2026-12-06): gufo prefill is 17%~32% faster (Q4_K_XL: gufo 3163/3226/2979 vs hon6 2707/2453/2281 at 4K/32K/128K); hon6t + dense4 decodes faster (79.6, MTP 103.6; gufo 58.1, MTP 73.1), while on the same Q4_K_XL file gufo is faster. See section 12 of the experiment log.
+The complete journey from stock llama.cpp to slightly beating gufo on prefill and beating halogen on generation includes 5 prefill optimizations, 7 generation improvements, key findings, and full data: [docs/hon6/experiments.en.md](docs/hon6/experiments.en.md).
 
-Every attempt (including the ones that did not help), pitfalls and full experimental data: [docs/hon6/experiments.en.md](docs/hon6/experiments.en.md). Charts are labeled in Chinese.
+All attempts (including ineffective ones), pitfalls and comprehensive experimental data are documented there. Charts are labeled in Chinese.
 
 ![512K prefill time breakdown](docs/hon6/img/h6_prof.png)
 
@@ -213,6 +214,57 @@ Experimental switches, off by default (tried, no gain, code kept): `HON6_LIF` (f
 | HON6_LIF_DBG | Print candidate / fallback counts of fused top-k |
 | HON6_KP_T | Print indexer mask fill time |
 | HON6_NOGRAPH | Disable HIP graph (for profiling) |
+
+## Serving with llama-server (HON6_RT)
+
+hon6t was originally a benchmarking tool. It's now embedded in llama-server to function as a production service, supporting OpenAI and Anthropic interfaces and tool calling (compatible with Claude Code).
+
+### How It Works
+
+Speculative decoding: Prefill with llama.cpp, migrate all layer states to hon6t after the first token for speculative generation, then recompute the new token through llama.cpp, letting prefix caching work for the next round.
+
+```
+llama.cpp prefill → Migrate state (~12ms) → hon6t speculative gen + sampling → Recompute new token (~20ms)
+```
+
+Sampling runs on GPU (temperature, top_k, top_p, min_p), verified per-position. Requests with images automatically fall back to llama.cpp; requests with penalties/DRY/mirostat parameters also fall back.
+
+### Build and Launch
+
+```bash
+cmake --build build -j --target llama-server hon6rt
+HON6_RT=$PWD/build/bin/libhon6rt.so HON6_MTP_TAIL=256 \
+./build/bin/llama-server -m q4-dense4.gguf -ngl 99 -c 131072 --parallel 1 -fa on --jinja \
+  -ctk f16 -ctv f16 -b 8192 -ub 8192 -ot per_layer_token_embd.weight=CPU --port 8093
+```
+
+| Parameter | Description |
+|---|---|
+| `--parallel 1` | Single-stream only (hon6t limitation) |
+| `HON6_RT=libhon6rt.so` | Path to speculative decoding library |
+| `HON6_MTP_TAIL=256` | Only compute MTP KV for last 256 positions, prefill returns to ~3000 tok/s |
+
+### Measured Performance
+
+- **Prefill** (6K+ prompts): 3000~3100 tok/s (was ~2600)
+- **Generation** (sampling, temperature 1.0): 84 tok/s (was ~73)
+- **Generation** (write code, greedy): 160~177 tok/s
+- **Correctness**: Verified by split perplexity: llama.cpp prefill half, hon6t continues, differs by only 0.3%
+
+### Integrating with Claude Code
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8093
+export ANTHROPIC_API_KEY=sk-test  # arbitrary
+claude
+```
+
+Tool calling: llama-server enforces strict syntax for tool calls; hon6t checks syntax before yielding each token, proceeds if valid, falls back to llama.cpp if invalid.
+
+### Limitations
+
+- Single-stream execution, no concurrent requests
+- Article generation ~84 tok/s (sampled): prose has nothing to copy from, and the 2nd chained MTP draft is accepted only ~40% of the time; going further needs a trained multi-token draft head like halogen's
 
 ## Known Limitations
 

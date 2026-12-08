@@ -3209,6 +3209,7 @@ struct llama_model_qwen4exp : public llama_model_base {
 
         // hon6：稀疏注意力的选择结果（build_qsa_sel 填，build_attn_qsa 用完清空）
         ggml_tensor * hon6_top_k  = nullptr;
+        ggml_tensor * hon6_pos    = nullptr;   // 稀疏注意力走 gufo 内核时读起始位置
         ggml_tensor * hon6_score  = nullptr;
         ggml_tensor * hon6_blocks = nullptr;
         ggml_tensor * hon6_extra  = nullptr;

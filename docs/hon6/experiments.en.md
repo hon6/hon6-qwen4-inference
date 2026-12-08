@@ -311,3 +311,128 @@ Decode (tok/s):
 ![](img/vs_prefill.png)
 
 ![](img/vs_decode.png)
+
+## 13. 12-07: Prefill past gufo, decode past halogen, integrated into llama-server
+
+Motivation: a reader reported gufo + Q4_K_XL prefill at 3300+. Measured on the same machine on the same day, gufo 0.40 was indeed 17%~32% faster (4K 3238 / 32K 3246 / 128K 3013 vs hon6 2707 / 2453 / 2281). halogen 0.22 (peonist-ai) had also added Qwen4 support with very fast decode. Goal: beat gufo on prefill and halogen on decode, then put it behind the writing service.
+
+### Prefill: 5 changes
+
+| Change | Notes |
+|---|---|
+| Batch 4096→16384 | gufo's source uses 14208-token batches; larger batches amortize each expert's weight read over more tokens |
+| Ported gufo's Qwen4 kernels | MoE experts, DeltaNet linear attention, sparse attention (MIT, attributed, see vendor/gufo40/) |
+| Fixed a tensor reuse bug | Tensors used by the MoE combine were recycled early by the allocator (PPL 11.58); adding the dependency restored bit-exact output |
+| Indexer 1024 keys per block | Was 256, re-reading the query vectors; 128K indexer 388ms→266ms |
+| Row-block-major grid everywhere | No more slowdown on large batches |
+
+Results (Q4_K_XL, ub 16384, same machine/day, mean of 2 runs, tok/s):
+
+| Context | hon6 day before | gufo 0.40 | hon6 |
+|---|---|---|---|
+| 4K | 2707 | 3238 | 3315 |
+| 32K | 2453 | 3246 | 3289 |
+| 128K | 2281 | 3013 | 3050 |
+
+PPL 16K 8.7038, 64K 10.3595, bit-identical before and after.
+
+![](img/cb_prefill.png)
+
+### Decode: the climb (code prompt, greedy, tok/s)
+
+| Step | Change | Speed |
+|---|---|---|
+| 0 | Start | 143 |
+| 1 | Each expert computes only the tokens routed to it | 159 |
+| 2 | Dense layers use WMMA instructions | 163 |
+| 3 | Lazy DeltaNet state commit | 166 |
+| 4 | Verify up to 16 tokens per step (was 8) | 170 |
+| 5 | Grouping large batches to avoid register spills | 177 |
+| 6 | Bolder draft policy (adaptive prior 0.97) | 180 |
+
+Against halogen 0.22.2, alternating 3 rounds each on the same machine (512 tokens, greedy; an Android emulator was using 600% CPU, so only relative numbers matter):
+
+| | hon6t | halogen | Lead |
+|---|---|---|---|
+| Code | 180.0 | 174.6 | +3.1% |
+| Article | 106.2 | 98.3 | +8.0% |
+
+Every hon6t run beat every halogen run (halogen best 178.6, hon6t worst 178.7).
+
+![](img/cb_decode.png)
+
+![](img/cb_climb.png)
+
+### Findings
+
+- **Verifying more tokens per step is slower mainly because the expert union grows**: 4 tokens touch 24 experts, 8 tokens touch 41. More weight bytes really are read. This cost is inherent to speculative decoding on MoE. Per token, verifying 16 at once costs about 2.9ms each.
+- **In code edits, half the steps accept a dozen-plus tokens**: in 57 steps MTP drafted 1 token and it was accepted. In 34 steps copy-drafting proposed 9~15 tokens and all were accepted. In 6 steps all 4~8 drafted tokens were accepted. In 7 steps nothing was accepted.
+- **Breakdown of a 27ms step**:
+
+  | Part | ms |
+  |---|---|
+  | dense matmul | 8.5 |
+  | expert gate/up | 5.4 |
+  | expert down | 4.9 |
+  | hyper-connection small kernels (81 pairs) | 3.6 |
+  | inter-kernel gaps | 1.2 |
+  | attention | 1.4 |
+  | GDN | 1.3 |
+  | other | 1.0 |
+
+![](img/cb_pertoken.png)
+
+![](img/cb_where.png)
+
+### Tried, didn't help
+
+- IQ4_XS expert weights (4.25 bit, 5.6% smaller): codebook lookup cost ate the savings. It was slower and PPL was 0.3% worse.
+- Chaining 2~3 MTP drafts: the 2nd draft is accepted only 69% (code) / ~40% (prose). Not worth it.
+- Fusing MTP into the main graph, weight prefetch, various block sizes: all within noise.
+
+### Random bug: memset vs compute stream race
+
+The same input run 8 times gave PPL anywhere between 10.49 and 10.61. Cause: buffers were zeroed asynchronously on the default stream while compute ran on a separate non-blocking stream. Occasionally the zeroing finished after the first kernel and wiped freshly written state. One sync after allocation fixed it: 8 runs gave an identical 10.5828.
+
+![](img/cb_bug.png)
+
+### llama-server integration (libhon6rt.so)
+
+With `HON6_RT=.../libhon6rt.so` set and `--parallel 1`, llama-server:
+
+1. Prefills as usual: big batches, prefix cache, chat template, tool calling, OpenAI/Anthropic APIs, and vision all still work. During prefill it fills MTP-layer KV only for the last `HON6_MTP_TAIL=256` positions.
+2. After the first token is sampled, migrates state to hon6t in about 12ms: attention KV, indexer cache, DeltaNet state, conv history, PLE history, and the MTP layer. Verified by split perplexity: llama.cpp reads the first half and hon6t continues. The result differs from a full hon6t run by only 0.3%.
+3. hon6t generates speculatively with copy-drafting + MTP. Sampling runs on the GPU in llama.cpp's order (top_k→top_p→min_p→temperature), with per-position verification, so the output distribution is unchanged.
+4. Checks each token against the grammar before handing it to the server, since tool calls use a strict grammar. On a violation it stops and hands control back to llama.cpp.
+5. Re-reads the generated tokens with llama.cpp afterwards (about 20ms), so the next turn's prefix cache still hits.
+6. Falls back to the original path when a request uses parameters hon6t doesn't support (penalties, DRY, XTC, logit_bias, multimodal input).
+
+Effect of filling only the last 256 MTP positions (dense4, ub 4096, tok/s):
+
+| Prompt | fill all | tail 256 |
+|---|---|---|
+| 3.2K | 2062 | 2707 |
+| 6.7K | 2073 | 2848 |
+| 13.8K | 2122 | 2995 |
+
+With batch 8192: 6.7K 3054, 13.8K 3096.
+
+Writing service measurements:
+
+| Workload | tok/s |
+|---|---|
+| prefill, prompts ≥6K | 3000~3100 |
+| article writing (temperature 1.0 sampling, was ~73) | 84 |
+| polishing | 90 |
+| code (greedy) | 160~177 |
+
+Claude Code connects through the Anthropic API and tool calls work.
+
+![](img/cb_tail.png)
+
+![](img/cb_arch.png)
+
+### Limitations
+
+- Prose decode is ~84 (sampled) ~106 (greedy) tok/s, short of 150. Prose has no source text to copy from, and the 2nd MTP draft is accepted only ~40% of the time. Going further needs a trained multi-token draft head.
+- hon6t keeps a single state, so the service runs one slot.

@@ -1,12 +1,133 @@
 // hon6t：千问4 多 token 引擎 —— 一次前向 T 个 token（投机验证 / 分块读入），MTP 草稿，贪心投机解码
 // 权重直接用 llama.cpp 加载进显存的那份；前向全部是 hon6 自己的内核。
 #include "hon6-p.cuh"
+#ifndef HON6_DBG_K5OLD
+#define HON6_DBG_K5OLD 0
+#endif
 __global__ void k_empty() {}
+// 转置拷贝：dst[a * B + b] = src[b * A + a]（每组 n 个矩阵依次排开）
+// 按位置取格子：dst[p * cols + c] = src[cell[p] * ld + c]（half）
+__global__ void k_gather_rows_h(const __half * __restrict__ src, int64_t ld, const int32_t * __restrict__ cell, int n, int cols, __half * __restrict__ dst) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (int64_t) n * cols) return;
+    const int64_t p = i / cols, c = i % cols;
+    if (cell[p] < 0) return;   // 源里没有这个位置：保留原值
+    dst[i] = src[(int64_t) cell[p] * ld + c];
+}
+// 索引器缓存（f16，每格 [原始键 D | 池化键槽 D]，行距 ld 个 half）→ hon6t 的 idx_raw（f32）、idx_pool（f32）、idx_pool16
+__global__ void k_idx_import(const __half * __restrict__ src, int64_t ld, int D, int n, int kp,
+        float * __restrict__ raw, float * __restrict__ pool, _Float16 * __restrict__ pool16, const int32_t * __restrict__ cell) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < (int64_t) n * D) { const int64_t r = i / D, c = i % D; if (cell[r] >= 0) raw[i] = __half2float(src[(int64_t) cell[r] * ld + c]); }
+    const int np = n / kp;
+    if (i < (int64_t) np * D) {
+        const int64_t p = i / D, c = i % D;
+        if (cell[p * kp + kp - 1] < 0) return;
+        const __half v = src[(int64_t) cell[p * kp + kp - 1] * ld + D + c];
+        pool[i] = __half2float(v); pool16[i] = (_Float16) __half2float(v);
+    }
+}
+__global__ void k_transpose_f32(const float * __restrict__ src, float * __restrict__ dst, int A, int B, int nmat) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x, per = (int64_t) A * B;
+    if (i >= per * nmat) return;
+    const int64_t m = i / per, r = i % per, a = r / B, b = r % B;
+    dst[m * per + a * B + b] = src[m * per + b * A + a];
+}
+// ---------- 采样（服务模式）：每行一个块。temperature + min_p + top_p，按前缀和逆变换抽一个 token ----------
+// min_p：保留 p ≥ min_p·p_max，即 logit ≥ max + T·ln(min_p)；top_p：二分找 logit 阈值 τ，使 Σ_{l≥τ} p ≥ top_p（保留最少的头部）
+__device__ float blk_sum(float v, float * sh) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = v;
+    __syncthreads();
+    float t = 0.f; for (int i = 0; i < (int) (blockDim.x >> 5); ++i) t += sh[i];
+    return t;
+}
+__device__ float blk_max(float v, float * sh) {
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor(v, o, 32));
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = v;
+    __syncthreads();
+    float t = -INFINITY; for (int i = 0; i < (int) (blockDim.x >> 5); ++i) t = fmaxf(t, sh[i]);
+    return t;
+}
+__global__ void __launch_bounds__(1024) k_sample(const float * __restrict__ logits, int V, int ld, float temp, int top_k, float top_p, float min_p,
+        const float * __restrict__ u, int32_t * __restrict__ out) {
+    // 与 llama.cpp 默认采样链一致：top_k → top_p → min_p 都按原始 logit（温度 1）筛，最后才按温度抽样
+    __shared__ float sh[32];
+    __shared__ float pre[1024];
+    const float * L = logits + (size_t) blockIdx.x * ld;
+    const int n = blockDim.x, tid = threadIdx.x;
+    float m = -INFINITY;
+    for (int i = tid; i < V; i += n) m = fmaxf(m, L[i]);
+    m = blk_max(m, sh);
+    auto count = [&](float tau) { float c = 0.f; for (int i = tid; i < V; i += n) c += L[i] >= tau ? 1.f : 0.f; return blk_sum(c, sh); };
+    auto mass = [&](float tau) { float s = 0.f; for (int i = tid; i < V; i += n) { const float l = L[i]; if (l >= tau) s += __expf(l - m); } return blk_sum(s, sh); };
+    float thr = -INFINITY;
+    if (top_k > 0 && top_k < V) {   // 最大的 τ 使 ≥τ 的个数 ≥ k
+        float lo = m - 60.f, hi = m;
+        for (int k = 0; k < 30; ++k) { const float mid = 0.5f * (lo + hi); if (count(mid) >= (float) top_k) lo = mid; else hi = mid; }
+        thr = lo;
+    }
+    if (top_p < 1.f) {
+        const float Z = mass(thr), want = top_p * Z;
+        float lo = fmaxf(thr, m - 60.f), hi = m;
+        for (int k = 0; k < 30; ++k) { const float mid = 0.5f * (lo + hi); if (mass(mid) >= want) lo = mid; else hi = mid; }
+        thr = fmaxf(thr, lo);
+    }
+    if (min_p > 0.f) thr = fmaxf(thr, m + logf(min_p));
+    const float it = 1.f / temp;
+    const int per = (V + n - 1) / n, c0 = tid * per, c1 = min(V, c0 + per);
+    float s = 0.f;
+    for (int i = c0; i < c1; ++i) { const float l = L[i]; if (l >= thr) s += __expf((l - m) * it); }
+    pre[tid] = s;
+    __syncthreads();
+    for (int o = 1; o < n; o <<= 1) { const float v = tid >= o ? pre[tid - o] : 0.f; __syncthreads(); pre[tid] += v; __syncthreads(); }
+    const float Z = pre[n - 1], x = u[blockIdx.x] * Z;
+    const float before = tid ? pre[tid - 1] : 0.f;
+    if (x >= before && (x < pre[tid] || tid == n - 1) && s > 0.f) {
+        float acc = before; int pick = -1;
+        for (int i = c0; i < c1; ++i) { const float l = L[i]; if (l >= thr) { acc += __expf((l - m) * it); pick = i; if (acc > x) break; } }
+        out[blockIdx.x] = pick;
+    }
+}
+// 连猜：取本次 MTP 的 argmax（子词表下标→原 id）记为第 k 个草稿，并作为下一次的输入 token，位置接在上次末位之后
+__global__ void k_chain_take(const int32_t * am, const int32_t * subids, int32_t * chain, int k, int32_t * tok, int32_t * pos, int t_prev) {
+    const int id = subids ? subids[am[0]] : am[0];
+    chain[k] = id; tok[0] = id; pos[0] = pos[t_prev - 1] + 1;
+}
+// 融合 MTP：MTP 的输入 token = 主模型各位置的 argmax，位置后移一格
+__global__ void k_mtp_shift(const int32_t * am, int32_t * tok, int32_t * pos, int T) { if ((int) threadIdx.x < T) { tok[threadIdx.x] = am[threadIdx.x]; pos[threadIdx.x] += 1; } }
+#define HON6_TSW8(T, EXPR) switch (T) { case 1: { constexpr int TT = 1; EXPR; } break; case 2: { constexpr int TT = 2; EXPR; } break; \
+                                       case 3: { constexpr int TT = 3; EXPR; } break; case 4: { constexpr int TT = 4; EXPR; } break; \
+                                       case 5: { constexpr int TT = 5; EXPR; } break; case 6: { constexpr int TT = 6; EXPR; } break; \
+                                       case 7: { constexpr int TT = 7; EXPR; } break; default: { constexpr int TT = 8; EXPR; } break; }
 #define HON6_TSW(T, EXPR) switch (T) { case 1: { constexpr int TT = 1; EXPR; } break; case 2: { constexpr int TT = 2; EXPR; } break; \
-                                       case 3: { constexpr int TT = 3; EXPR; } break; default: { constexpr int TT = 4; EXPR; } break; }
+                                       case 3: { constexpr int TT = 3; EXPR; } break; case 4: { constexpr int TT = 4; EXPR; } break; \
+                                       case 5: { constexpr int TT = 5; EXPR; } break; case 6: { constexpr int TT = 6; EXPR; } break; \
+                                       case 7: { constexpr int TT = 7; EXPR; } break; case 8: { constexpr int TT = 8; EXPR; } break; \
+                                       case 9: { constexpr int TT = 9; EXPR; } break; case 10: { constexpr int TT = 10; EXPR; } break; \
+                                       case 11: { constexpr int TT = 11; EXPR; } break; case 12: { constexpr int TT = 12; EXPR; } break; \
+                                       case 13: { constexpr int TT = 13; EXPR; } break; case 14: { constexpr int TT = 14; EXPR; } break; \
+                                       case 15: { constexpr int TT = 15; EXPR; } break; default: { constexpr int TT = 16; EXPR; } break; }
 
 #include "llama.h"
+#include <random>
+#include <mutex>
+#include <ctime>
+#include "cpp-httplib/httplib.h"
+#include "nlohmann/json.hpp"
 #include "llama-model.h"
+// 状态迁移要读 llama.cpp 内存里的各层张量（KV 缓存的层表是私有成员）
+#define private public
+#define protected public
+#include "llama-kv-cache.h"
+#include "llama-memory-recurrent.h"
+#include "llama-memory-hybrid-idx.h"
+#include "llama-memory-hybrid.h"
+#include "llama-context.h"
+#undef private
+#undef protected
 #include "ggml-backend.h"
 
 #include <cstdio>
@@ -33,7 +154,8 @@ static __global__ void k_fill_rand(float * p, size_t n, uint32_t seed) {
         p[i] = ((x & 0xFFFF) / 65536.f - 0.5f) * 0.2f;
     }
 }
-template <typename T> static T * dalloc(size_t n) { void * p; CK(hipMalloc(&p, n * sizeof(T))); CK(hipMemset(p, 0, n * sizeof(T))); return (T *) p; }
+// 清零走默认流且是异步的，计算流是非阻塞流、不会等它：必须同步，否则清零可能晚于第一次前向，冲掉刚写的状态（12-07 查出的随机错误）
+template <typename T> static T * dalloc(size_t n) { void * p; CK(hipMalloc(&p, n * sizeof(T))); CK(hipMemset(p, 0, n * sizeof(T))); CK(hipDeviceSynchronize()); return (T *) p; }
 
 static __global__ void ple_gate_kernel(const float * keyn, const float * qn, const float * val, float * gated, int n) {
     __shared__ float sh[32];
@@ -98,15 +220,21 @@ struct Hon6T {
     int pf_grid = getenv("HON6_PFG") ? atoi(getenv("HON6_PFG")) : 40;
     bool pf_on = getenv("HON6_PF") && atoi(getenv("HON6_PF")) == 1;
     int32_t * pin_tok, * pin_pos, * pin_arg;  // 锁页主机缓冲
+    unsigned long long * d_amax2 = nullptr; int32_t * d_argmax2 = nullptr;   // 融合 MTP 的逐行草稿
     float * pin_emb = nullptr;
     // 线性注意力状态：每层 TMAX+1 个槽轮转
     std::vector<std::array<float *, TMAX + 1>> ssm, conv;
+    std::vector<float *> gdn_pend;
+    // DeltaNet 延迟提交：状态只存一份，每步开头补上一步被接受的 token（每步读写状态各一次，与 T 无关）；HON6_GDN_LAZY=0 退回逐 token 快照
+    const bool gdn_lazy = !getenv("HON6_GDN_LAZY") || atoi(getenv("HON6_GDN_LAZY"));
+    int npend = 0;
     int slot = 0;
     // 注意力缓存（含 MTP 层）
     std::vector<__half *> kc, vc;
     std::vector<float *> idx_raw, idx_pool;
     std::vector<_Float16 *> idx_pool16;
     // PLE
+    _Float16 * ple_emb16 = nullptr; float * ple_keyT = nullptr, * ple_valT = nullptr;
     float * ple_emb, * ple_key, * ple_val, * ple_keyn, * ple_qn, * ple_gated, * ple_norm, * ple_hist, * ple_hist_bak, * ple_conv;
     std::vector<float> h_emb;
     std::vector<int32_t> hist_tok;
@@ -125,6 +253,25 @@ struct Hon6T {
         n_vocab = m.output->ne[1];
         for (int il = 0; il < n_layer; ++il) if (hp.is_ple(il)) ple_layer = il;
         if (n_embd != NE || hc != HC || hc_lr + hc != LOS || n_ff != 512 || (int) hp.n_ff_shexp != n_ff) { fprintf(stderr, "hon6t：维度不符\n"); exit(1); }
+        // 生成内核按每超级块字节数在内核里选格式（q4_K/q5_K/q6_K/q8_0），dense4 与 Q4_K_XL 等混合配方都能跑
+        for (int il = 0; il < n_layer; ++il) {
+            const auto & L = m.layers[il];
+            auto need = [&](const ggml_tensor * t, std::initializer_list<ggml_type> ok, const char * nm) {
+                if (!t) return;
+                for (ggml_type ty : ok) if (t->type == ty) return;
+                fprintf(stderr, "hon6t：第 %d 层 %s 是 %s，生成内核不支持\n", il, nm, ggml_type_name(t->type));
+                exit(1);
+            };
+            const auto KQ = {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS};
+            need(L.ffn_gate_exps, KQ, "ffn_gate_exps"); need(L.ffn_up_exps, KQ, "ffn_up_exps"); need(L.ffn_down_exps, KQ, "ffn_down_exps");
+            need(L.ffn_down_shexp, KQ, "ffn_down_shexp"); need(L.hc_attn_up, KQ, "hc_attn_up"); need(L.hc_ffn_up, KQ, "hc_ffn_up");
+            if (L.ffn_gate_exps && L.ffn_up_exps && L.ffn_gate_exps->type != L.ffn_up_exps->type) { fprintf(stderr, "hon6t：第 %d 层 gate/up 格式不同\n", il); exit(1); }
+            // 可选的 k8_moe_gu（HON6_GU8）和 k9_moe_down（HON6_DS）仍写死 dense4 格式
+            if ((L.ffn_gate_exps && L.ffn_gate_exps->type != GGML_TYPE_Q5_K) || (L.ffn_down_exps && L.ffn_down_exps->type != GGML_TYPE_Q6_K) ||
+                (L.ffn_down_shexp && L.ffn_down_shexp->type != GGML_TYPE_Q4_K)) dense4 = false;
+        }
+        if (!dense4) { gu8 = false; ds_ok = false; }
+        if (m.tok_embd->type != GGML_TYPE_Q4_K && m.tok_embd->type != GGML_TYPE_IQ4_NL) { fprintf(stderr, "hon6t：词嵌入格式 %s 不支持\n", ggml_type_name(m.tok_embd->type)); exit(1); }
         const bool has_mtp = (int) m.layers.size() > il_mtp && m.layers[il_mtp].nextn.eh_proj != nullptr;
         fprintf(stderr, "hon6t：%d 层 + MTP %s，上下文 %d\n", n_layer, has_mtp ? "有" : "无", n_ctx);
         if (!has_mtp) il_mtp = -1;
@@ -155,16 +302,17 @@ struct Hon6T {
         attn_o = dalloc<float>(T * n_head * head_dim); attn16 = dalloc<_Float16>(T * n_head * head_dim);
         moe_logit = dalloc<float>(T * hp.n_expert); moe_w = dalloc<float>(T * 8); moe_ids = dalloc<int32_t>(T * 8);
         sg = dalloc<float>(T); gs = dalloc<float>(T * n_ff); us = dalloc<float>(T * n_ff); h16 = dalloc<_Float16>(T * 9 * n_ff);
-        logits = dalloc<float>((size_t) T * n_vocab); d_argmax = dalloc<int32_t>(T); d_amax = dalloc<unsigned long long>(T); d_route = dalloc<MoeRoute>(1); d_slot = dalloc<int32_t>(1); d_sink = dalloc<int>(1);
+        logits = dalloc<float>((size_t) T * n_vocab); d_argmax = dalloc<int32_t>(T); d_amax = dalloc<unsigned long long>(T); d_amax2 = dalloc<unsigned long long>(T); d_argmax2 = dalloc<int32_t>(T); d_chain = dalloc<int32_t>(TMAX); d_route = dalloc<MoeRoute>(1); d_slot = dalloc<int32_t>(2); d_sink = dalloc<int>(1);
         CK(hipStreamCreateWithFlags(&st2, hipStreamNonBlocking));
-        CK(hipHostMalloc(&pin_tok, 64)); CK(hipHostMalloc(&pin_pos, 64)); CK(hipHostMalloc(&pin_arg, 64));
+        CK(hipHostMalloc(&pin_tok, 64)); CK(hipHostMalloc(&pin_pos, 128)); CK(hipHostMalloc(&pin_arg, 128));
         emb = dalloc<float>(T * NE); eh16 = dalloc<_Float16>(T * HC * 2 * NE);
         const int nl = n_layer + 1;
-        ssm.resize(nl); conv.resize(nl);
+        ssm.resize(nl); conv.resize(nl); gdn_pend.assign(nl, nullptr);
         kc.assign(nl, nullptr); vc.assign(nl, nullptr); idx_raw.assign(nl, nullptr); idx_pool.assign(nl, nullptr); idx_pool16.assign(nl, nullptr);
         for (int il = 0; il < nl; ++il) {
             if (il < n_layer && hp.is_recr(il)) {
-                for (int s = 0; s <= TMAX; ++s) { ssm[il][s] = dalloc<float>((size_t) ssm_nv * ssm_d * ssm_d); conv[il][s] = dalloc<float>((size_t) 3 * conv_ch); }
+                for (int s = 0; s <= TMAX; ++s) { ssm[il][s] = (s == 0 || !gdn_lazy) ? dalloc<float>((size_t) ssm_nv * ssm_d * ssm_d) : nullptr; conv[il][s] = dalloc<float>((size_t) 3 * conv_ch); }
+                gdn_pend[il] = dalloc<float>((size_t) TMAX * ssm_nv * 257);
             } else if (il < n_layer || il_mtp >= 0) {
                 kc[il] = dalloc<__half>((size_t) n_ctx * n_head_kv * head_dim);
                 vc[il] = dalloc<__half>((size_t) n_ctx * n_head_kv * head_dim);
@@ -176,6 +324,7 @@ struct Hon6T {
         if (ple_layer >= 0) {
             const int pd = hp.ple_head_dim * hp.ple_n_heads;
             ple_emb = dalloc<float>(T * pd); ple_key = dalloc<float>(HD); ple_val = dalloc<float>(NE);
+            ple_emb16 = dalloc<_Float16>((size_t) T * pd); ple_keyT = dalloc<float>((size_t) T * HD); ple_valT = dalloc<float>((size_t) T * NE);
             ple_keyn = dalloc<float>(HD); ple_qn = dalloc<float>(HD); ple_gated = dalloc<float>(HD); ple_norm = dalloc<float>(T * HD);
             const int hist = (hp.ple_conv_kernel - 1) * hp.ple_ngram_size;
             ple_hist = dalloc<float>((size_t) hist * HD); ple_hist_bak = dalloc<float>((size_t) hist * HD); ple_conv = dalloc<float>(HD);
@@ -190,13 +339,13 @@ struct Hon6T {
         return Mv3Seg{(const uint8_t *) w->data, rb(w), nrows, (int) w->type, epi, y, ldy, scale, rpw};
     }
     // ---------- 持久化融合：可融合阶段攒进 pa，遇到不可融合的内核或攒满时一次发射 ----------
-    bool pmode = getenv("HON6_P") && atoi(getenv("HON6_P"));
+    bool pmode = getenv("HON6_P") && atoi(getenv("HON6_P"));   // 常驻内核：只支持 T≤8，且 TMAX 改大后会卡死，勿开
     PArgs pa{}; int pa_T = 0, pa_nmv = 0, pgrid = 0;
     unsigned * pbar = dalloc<unsigned>(16);
     void p_flush() {
         if (pa.n_op == 0) return;
         pa.bar = pbar;
-        HON6_TSW(pa_T, (k_persist<TT><<<pgrid_for(TT), 256, 0, st>>>(pa)));
+        HON6_TSW8(pa_T, (k_persist<TT><<<pgrid_for(TT), 256, 0, st>>>(pa)));
         pa = PArgs{}; pa_nmv = 0;
     }
     int pgrid_t[TMAX + 1] = {};
@@ -209,7 +358,7 @@ struct Hon6T {
         return g;
     }
     int pgrid_for(int TT) {
-        if (!pgrid_t[TT]) { HON6_TSW(TT, (pgrid_t[TT] = pgrid_calc<TT>())); }
+        if (!pgrid_t[TT]) { HON6_TSW8(TT, (pgrid_t[TT] = pgrid_calc<TT>())); }
         return pgrid_t[TT];
     }
     POp & p_push(int T, int kind, int nb, bool mv = false) {
@@ -221,27 +370,61 @@ struct Hon6T {
     }
     template <int T>
     void mv_group_t(std::initializer_list<Mv3Seg> segs, const float * x, const _Float16 * x16, int K) {
+        mv_group_v<T>(std::vector<Mv3Seg>(segs), x, x16, K);
+    }
+    template <int T>
+    void mv_group_v(const std::vector<Mv3Seg> & segs, const float * x, const _Float16 * x16, int K) {
         Mv3Group g{}; int blk = 0;
-        for (const auto & s : segs) { g.s[g.n] = s; g.blk_start[g.n] = blk; blk += (s.nrows + 8 * s.rpw - 1) / (8 * s.rpw); ++g.n; }
+        static const bool mvr = getenv("HON6_MVR") && atoi(getenv("HON6_MVR"));   // 多行版：寄存器溢出，实测不快，默认关
+        static const bool wmv = !getenv("HON6_WMV") || atoi(getenv("HON6_WMV"));   // 多 token q4_K 稠密走 WMMA（每块 16 行）
+        bool all12 = true; int n12 = 0; for (const auto & s : segs) { all12 = all12 && s.type == 12; n12 += s.type == 12; }
+        // 混合格式组（如路由 f16 + 共享专家 q4_K、注意力 q4_K + q5_K + bf16）：q4_K 段拆出去走 WMMA，其余段另发一次
+        static const bool wsplit = !getenv("HON6_WSPLIT") || atoi(getenv("HON6_WSPLIT"));
+        if (wsplit && wmv && !all12 && n12 > 0 && T >= (getenv("HON6_WMV_T") ? atoi(getenv("HON6_WMV_T")) : 4) && !pmode && x16 && K % 256 == 0) {
+            std::vector<Mv3Seg> a, b;
+            for (const auto & s : segs) (s.type == 12 ? a : b).push_back(s);
+            mv_group_v<T>(a, x, x16, K);
+            mv_group_v<T>(b, x, x16, K);
+            return;
+        }
+        static const int wmv_t = getenv("HON6_WMV_T") ? atoi(getenv("HON6_WMV_T")) : 4;   // T 达到这个数才走 WMMA（小 T 逐 token 点积更快）
+        const bool use_wmv = wmv && (!getenv("HON6_MVW") || atoi(getenv("HON6_MVW"))) && T >= wmv_t && !pmode && x16 && all12 && K % 256 == 0 && (getenv("HON6_WMV_K") ? K >= atoi(getenv("HON6_WMV_K")) : true);
+        for (auto s : segs) {
+            if (T > 1 && mvr && !pmode && (s.type == 12 || s.type == 13 || s.type == 14 || s.type == 8)) s.rpw = MVR;
+            if (use_wmv) s.rpw = 16;
+            g.s[g.n] = s; g.blk_start[g.n] = blk; blk += s.rpw == 16 ? (s.nrows + 15) / 16 : (s.nrows + 8 * s.rpw - 1) / (8 * s.rpw); ++g.n;
+        }
         g.blk_start[g.n] = blk; g.res = R; g.inj = lo + hc_lr; g.amax = d_amax;
         if (pmode) {
             POp & o = p_push(T, PO_MV, blk, true);
             pa.mg[pa_nmv] = g; o.ia = pa_nmv++; o.ib = K; o.p[0] = x; o.p[1] = x16;
             return;
         }
+        static const int mvb = getenv("HON6_MVB") ? atoi(getenv("HON6_MVB")) : 0;
+        const size_t shm = (size_t) T * K * 2;
+        if (T > 1 && mvb > 0 && x16 && shm <= 60 * 1024 && blk > mvb) {
+            k3_mv_group_s<T><<<mvb, 256, shm, st>>>(g, x, x16, K, blk);
+            return;
+        }
+        static const bool mvw = !getenv("HON6_MVW") || atoi(getenv("HON6_MVW"));   // 同格式组走专用内核
+        int wf = g.s[0].type;
+        for (int i = 1; i < g.n; ++i) if (g.s[i].type != wf) wf = 0;
+        if (g.s[0].rpw == 16) { k_wmv<T><<<blk, 256, 0, st>>>(g, x16, K); return; }   // WMMA 段（mv_group 里已按 16 行一块分好）
+        if (mvw && T > 1 && x16) switch (wf) {
+            case 12: k3_mv_group<T, 12><<<blk, 256, 0, st>>>(g, x, x16, K); return;
+            case 13: k3_mv_group<T, 13><<<blk, 256, 0, st>>>(g, x, x16, K); return;
+            case 14: k3_mv_group<T, 14><<<blk, 256, 0, st>>>(g, x, x16, K); return;
+            case 8:  k3_mv_group<T, 8><<<blk, 256, 0, st>>>(g, x, x16, K); return;
+        }
         k3_mv_group<T><<<blk, 256, 0, st>>>(g, x, x16, K);
     }
     void mv_group(int T, std::initializer_list<Mv3Seg> segs, const float * x, const _Float16 * x16, int K) {
-        switch (T) {
-            case 1: mv_group_t<1>(segs, x, x16, K); break;
-            case 2: mv_group_t<2>(segs, x, x16, K); break;
-            case 3: mv_group_t<3>(segs, x, x16, K); break;
-            default: mv_group_t<4>(segs, x, x16, K); break;
-        }
+        HON6_TSW(T, (mv_group_t<TT>(segs, x, x16, K)));
     }
 
     // MTP 草稿输出头只算高频词：子表 sub_out（行按 sub_ids 收集），argmax 后映射回原 id
     uint8_t * sub_out = nullptr; std::vector<int32_t> sub_ids; int n_sub = 0;
+    int32_t * d_subids = nullptr; int32_t * d_chain = nullptr;   // 设备端连猜：子词表映射、每步草稿
     void load_sub_vocab() {
         static const std::string def = std::string(getenv("HOME")) + "/hon6/vocab/mix.txt.ids";
         const char * fp = getenv("HON6_MTP_VOCAB") ? getenv("HON6_MTP_VOCAB") : def.c_str();
@@ -250,6 +433,7 @@ struct Hon6T {
         n_sub = getenv("HON6_MTP_NV") ? atoi(getenv("HON6_MTP_NV")) : 65536;
         sub_ids.resize(n_sub);
         n_sub = (int) fread(sub_ids.data(), 4, n_sub, f); fclose(f);
+        CK(hipMalloc(&d_subids, (size_t) n_sub * 4)); CK(hipMemcpy(d_subids, sub_ids.data(), (size_t) n_sub * 4, hipMemcpyHostToDevice));
         const int64_t rbo = rb(m.output);
         CK(hipMalloc(&sub_out, (size_t) n_sub * rbo));
         for (int i = 0; i < n_sub; ++i)
@@ -288,12 +472,14 @@ struct Hon6T {
     int gu_grid10 = getenv("HON6_GU") ? atoi(getenv("HON6_GU")) : 512;
     unsigned * lbcnt = dalloc<unsigned>(4);
     bool gu8 = getenv("HON6_GU8") && atoi(getenv("HON6_GU8"));
-    float * gu_buf = dalloc<float>(2 * 32 * 512 * TMAX);
+    bool dense4 = true, ds_ok = true;   // 全部是 dense4 配方时才允许写死格式的可选内核
+    float * gu_buf = dalloc<float>(2 * 8 * TMAX * 512 * TMAX);
     float * lo4 = dalloc<float>(HC * TMAX * LOS);
     void hc_mix(int T, const ggml_tensor * w_norm, const ggml_tensor * w_down, const ggml_tensor * w_up, bool inject) {
+        static const int upm_grid = getenv("HON6_UPM") ? atoi(getenv("HON6_UPM")) : 64;   // up_mix 块数（块内跨步循环；256 块时每块都重复 silu 暂存，64 最快）
         const int nlo = inject ? LOS : hc_lr;
         if (hc5 && pmode) {
-            POp & d = p_push(T, PO_HC_DOWN, (nlo + 7) / 8 * HC);
+            POp & d = p_push(T, PO_HC_DOWN, (nlo + 8 * HC_RPW - 1) / (8 * HC_RPW) * HC);
             d.p[0] = R; d.p[1] = w_norm->data; d.p[2] = w_down->data; d.p[3] = lo4; d.p[4] = rmsv; d.ia = nlo; d.la = rb(w_down); d.f = eps;
             POp & u = p_push(T, PO_HC_UP, NE / 8);
             u.p[0] = lo; u.p[1] = w_up->data; u.p[2] = R; u.p[3] = rmsv; u.p[4] = w_norm->data; u.p[5] = mixed; u.p[6] = mixed16; u.p[7] = lo4; u.p[8] = lo;
@@ -301,8 +487,15 @@ struct Hon6T {
             return;
         }
         if (hc5) {
-            HON6_TSW(T, (k5_hc_down<TT><<<dim3((nlo + 7) / 8, HC), 256, 0, st>>>(R, (const float *) w_norm->data, (const uint8_t *) w_down->data, rb(w_down), nlo, lo4, rmsv, eps)));
-            HON6_TSW(T, (k3_hc_up_mix<TT><<<NE / 8, 256, 0, st>>>(lo, (const uint8_t *) w_up->data, rb(w_up), R, rmsv, (const float *) w_norm->data, mixed, mixed16, lo4, lo, nlo)));
+            // k5 的 LDS 按 T 份输入定尺寸，T>8 放不下：每 8 个 token 发射一次
+            for (int t0 = 0; t0 < T; t0 += 8) { const int tn = std::min(8, T - t0);
+                // T≥3 时每波 4 行：块数少、每块重复的前段（读残差、RMS、转 f16）少（写代码 +2.6%）；T≤2 每波 1 行并行度更好
+                if (tn >= 3 && !HON6_DBG_K5OLD) { HON6_TSW8(tn, (k5_hc_down<TT, 4><<<dim3((nlo + 31) / 32, HC), 256, 0, st>>>(R + (size_t) t0 * HD, (const float *) w_norm->data, (const uint8_t *) w_down->data, rb(w_down), nlo, lo4 + (size_t) t0 * LOS, rmsv + (size_t) t0 * HC, eps))); }
+                else { HON6_TSW8(tn, (k5_hc_down<TT, 1><<<dim3((nlo + 7) / 8, HC), 256, 0, st>>>(R + (size_t) t0 * HD, (const float *) w_norm->data, (const uint8_t *) w_down->data, rb(w_down), nlo, lo4 + (size_t) t0 * LOS, rmsv + (size_t) t0 * HC, eps))); } }
+            // T>8 时寄存器溢出：每 8 个 token 发射一次（升维权重小，重复读命中缓存）
+            for (int t0 = 0; t0 < T; t0 += 8) { const int tn = std::min(8, T - t0);
+                HON6_TSW8(tn, (k3_hc_up_mix<TT><<<upm_grid, 256, 0, st>>>(lo + (size_t) t0 * LOS, (const uint8_t *) w_up->data, rb(w_up), R + (size_t) t0 * HD, rmsv + (size_t) t0 * HC, (const float *) w_norm->data,
+                    mixed + (size_t) t0 * NE, mixed16 + (size_t) t0 * NE, lo4 + (size_t) t0 * LOS, lo + (size_t) t0 * LOS, nlo))); }
             return;
         }
         if (T == 1) k4_hc_down<1><<<(nlo + 7) / 8, 256, 0, st>>>(R, (const float *) w_norm->data, (const uint8_t *) w_down->data, rb(w_down), nlo, lo, rmsv, eps);
@@ -311,7 +504,7 @@ struct Hon6T {
             k3_hc_prep<<<T, 256, 0, st>>>(R, (const float *) w_norm->data, xn16, rmsv, eps);
             HON6_TSW(T, (k3_hc_down<TT><<<(nlo + 7) / 8, 256, 0, st>>>(xn16, (const uint8_t *) w_down->data, rb(w_down), nlo, lo)));
         }
-        HON6_TSW(T, (k3_hc_up_mix<TT><<<NE / 8, 256, 0, st>>>(lo, (const uint8_t *) w_up->data, rb(w_up), R, rmsv, (const float *) w_norm->data, mixed, mixed16)));
+        HON6_TSW(T, (k3_hc_up_mix<TT><<<upm_grid, 256, 0, st>>>(lo, (const uint8_t *) w_up->data, rb(w_up), R, rmsv, (const float *) w_norm->data, mixed, mixed16)));
     }
 
     void layer_linear(int T, int il) {
@@ -327,9 +520,11 @@ struct Hon6T {
         a.dt_bias = (const float *) L.ssm_dt->data; a.ssm_a = (const float *) L.ssm_a->data; a.norm_w = (const float *) L.ssm_norm->data;
         a.out = gdn_out; a.out16 = gdn16;
         a.n_k = ssm_nk; a.n_v = ssm_nv; a.conv_ch = conv_ch; a.T = T; a.eps = eps;
+        a.S = ssm[il][0]; a.pend = gdn_pend[il];
         p_flush();
         static const int gdn_nr = getenv("HON6_GDN_NR") ? atoi(getenv("HON6_GDN_NR")) : 4;
-        if (gdn_nr == 8) k8_gdn<8><<<ssm_nv, 1024, 0, st>>>(a);
+        if (gdn_lazy) k4_gdn<<<ssm_nv, 512, 0, st>>>(a);
+        else if (gdn_nr == 8) k8_gdn<8><<<ssm_nv, 1024, 0, st>>>(a);
         else k3_gdn<<<ssm_nv, 512, 0, st>>>(a);
         mv_group(T, {seg(L.ssm_out, NE, nullptr, 0, EPI_HCPOST)}, gdn_out, gdn16, nz);
     }
@@ -434,7 +629,7 @@ struct Hon6T {
         HON6_TSW(T, (k3_moe_gu<TT><<<gu_grid, 256, 0, st>>>(d_route, (const uint8_t *) L.ffn_gate_exps->data, (const uint8_t *) L.ffn_up_exps->data,
                 rb(L.ffn_gate_exps), n_ff, mixed16, h16)));
         static const int dsplit = getenv("HON6_DS") ? atoi(getenv("HON6_DS")) : 1;
-        if (dsplit == 2 || dsplit == 4) {
+        if (ds_ok && (dsplit == 2 || dsplit == 4)) {
             const int nb = NE / (8 / dsplit);
             if (dsplit == 2) { HON6_TSW(T, (k9_moe_down<TT, 2><<<nb, 256, 0, st>>>((const uint8_t *) L.ffn_down_exps->data, rb(L.ffn_down_exps), d_route, h16, n_ff,
                 (const uint8_t *) L.ffn_down_shexp->data, rb(L.ffn_down_shexp), R, lo + hc_lr))); }
@@ -442,8 +637,10 @@ struct Hon6T {
                 (const uint8_t *) L.ffn_down_shexp->data, rb(L.ffn_down_shexp), R, lo + hc_lr))); }
             return;
         }
-        HON6_TSW(T, (k3_moe_down<TT><<<dn_grid, 256, 0, st>>>((const uint8_t *) L.ffn_down_exps->data, rb(L.ffn_down_exps), d_route, h16, n_ff,
-                (const uint8_t *) L.ffn_down_shexp->data, rb(L.ffn_down_shexp), R, lo + hc_lr)));
+        // T>8 时寄存器溢出：每 8 个 token 发射一次（第二批重读的专家权重多半还在缓存里）
+        for (int t0 = 0; t0 < T; t0 += 8) { const int tn = std::min(8, T - t0);
+            HON6_TSW8(tn, (k3_moe_down<TT><<<dn_grid, 256, 0, st>>>((const uint8_t *) L.ffn_down_exps->data, rb(L.ffn_down_exps), d_route, h16 + (size_t) t0 * 9 * n_ff, n_ff,
+                (const uint8_t *) L.ffn_down_shexp->data, rb(L.ffn_down_shexp), R + (size_t) t0 * HD, lo + hc_lr + (size_t) t0 * LOS, t0))); }
     }
 
 
@@ -521,13 +718,23 @@ struct Hon6T {
         const int pd = hp.ple_head_dim * hp.ple_n_heads;
         const int hist = (hp.ple_conv_kernel - 1) * hp.ple_ngram_size;
         CK(hipMemcpyAsync(ple_hist_bak, ple_hist, (size_t) hist * HD * 4, hipMemcpyDeviceToDevice, st));
+        static const bool ple_b = !getenv("HON6_PLE_B") || atoi(getenv("HON6_PLE_B"));   // key/value 对 T 个 token 一次算（逐 token 会重读权重 T 次）
+        const bool batch = ple_b && T > 1 && pd % 256 == 0;
+        if (batch) {
+            k_f32_to_f16<<<(T * pd + 255) / 256, 256, 0, st>>>(ple_emb, ple_emb16, (int64_t) T * pd);
+            mv_group(T, {seg(L.ple_key, HD, ple_keyT, HD), seg(L.ple_value, NE, ple_valT, NE)}, ple_emb, ple_emb16, pd);
+        }
         for (int t = 0; t < T; ++t) {
             float * rt = R + (size_t) t * HD;
+            float * pk = ple_key, * pv = ple_val;
+            if (batch) { pk = ple_keyT + (size_t) t * HD; pv = ple_valT + (size_t) t * NE; }
+            else {
             mv1(st, L.ple_key, HD, ple_emb + t * pd, EpiStore{ple_key, HD});
             mv1(st, L.ple_value, NE, ple_emb + t * pd, EpiStore{ple_val, NE});
-            k_rms_norm<<<hc, 256, 0, st>>>(ple_key, (const float *) L.ple_norm_key->data, ple_keyn, NE, HD, eps);
+            }
+            k_rms_norm<<<hc, 256, 0, st>>>(pk, (const float *) L.ple_norm_key->data, ple_keyn, NE, HD, eps);
             k_rms_norm<<<hc, 256, 0, st>>>(rt, (const float *) L.ple_norm_query->data, ple_qn, NE, HD, eps);
-            ple_gate_kernel<<<hc, 256, 0, st>>>(ple_keyn, ple_qn, ple_val, ple_gated, NE);
+            ple_gate_kernel<<<hc, 256, 0, st>>>(ple_keyn, ple_qn, pv, ple_gated, NE);
             k_rms_norm<<<hc, 256, 0, st>>>(ple_gated, (const float *) L.ple_norm_conv->data, ple_norm + (size_t) t * HD, NE, HD, eps);
             ple_conv_kernel<<<(HD + 255) / 256, 256, 0, st>>>(ple_norm + (size_t) t * HD, ple_hist, (const __half *) L.ple_conv1d->data, ple_conv, HD, hist, hp.ple_ngram_size, hp.ple_conv_kernel);
             k_add2<<<(HD + 255) / 256, 256, 0, st>>>(rt, ple_gated, ple_conv, HD);
@@ -563,23 +770,27 @@ struct Hon6T {
     }
     void upload(const int32_t * toks, int T, int p0) {
         for (int t = 0; t < T; ++t) { pin_tok[t] = toks[t]; pin_pos[t] = p0 + t; }
-        pin_pos[TMAX] = slot;   // 顺带传槽号
+        pin_pos[TMAX] = slot;   // 顺带传槽号、待补个数
+        pin_pos[TMAX + 1] = npend;
         CK(hipMemcpyAsync(d_tok, pin_tok, T * 4, hipMemcpyHostToDevice, st));
         CK(hipMemcpyAsync(d_pos, pin_pos, T * 4, hipMemcpyHostToDevice, st));
-        CK(hipMemcpyAsync(d_slot, pin_pos + TMAX, 4, hipMemcpyHostToDevice, st));
+        CK(hipMemcpyAsync(d_slot, pin_pos + TMAX, 8, hipMemcpyHostToDevice, st));
     }
 
     // ---------- 主模型前向：toks[0..T) 放在位置 pos..pos+T-1；结果 argmax → h_arg，残差留在 res ----------
     double th_up = 0, th_launch = 0, th_wait = 0; int th_n = 0;
-    void forward(const int32_t * toks, int T, int32_t * h_arg) {
+    // fuse_mtp：主前向后在同一个图里接着对 T 个位置都算 MTP 草稿（草稿写 mtp_arg[0..T)），省一次发射+同步
+    int32_t mtp_arg[TMAX];
+    void forward(const int32_t * toks, int T, int32_t * h_arg, bool fuse_mtp = false) {
         auto c0 = std::chrono::high_resolution_clock::now();
         upload(toks, T, pos);
         if (ple_layer >= 0) ple_rows(toks, T);
         auto c1 = std::chrono::high_resolution_clock::now();
-        run(T, [&] {
+        run(fuse_mtp ? 500 + T : T, [&] {
             R = res; ev_i = 0;
             if (il_mtp < 0) prefetch(0);
-            k_embed_q4K<<<T, 256, 0, st>>>((const uint8_t *) m.tok_embd->data, rb(m.tok_embd), d_tok, NE, res, hc);
+            if (m.tok_embd->type == GGML_TYPE_IQ4_NL) k_embed_iq4nl<<<T, 256, 0, st>>>((const uint8_t *) m.tok_embd->data, rb(m.tok_embd), d_tok, NE, res, hc);
+            else k_embed_q4K<<<T, 256, 0, st>>>((const uint8_t *) m.tok_embd->data, rb(m.tok_embd), d_tok, NE, res, hc);
             for (int il = 0; il < n_layer; ++il) {
                 const auto & L = m.layers[il];
                 pf_next = il + 1 < n_layer ? il + 1 : (il_mtp >= 0 ? il_mtp : -1);
@@ -597,9 +808,15 @@ struct Hon6T {
             mv_group(T, {seg(m.output, n_vocab, logits, n_vocab, EPI_ARGMAX)}, mixed, mixed16, NE);
             p_flush();
             k3_amax_read<<<1, 32, 0, st>>>(d_amax, d_argmax, T);
+            if (fuse_mtp) {
+                join_prefetch();
+                k_mtp_shift<<<1, 32, 0, st>>>(d_argmax, d_tok, d_pos, T);
+                mtp_core(res, T, true);
+            }
             join_prefetch();
         });
         CK(hipMemcpyAsync(pin_arg, d_argmax, T * 4, hipMemcpyDeviceToHost, st));
+        if (fuse_mtp) CK(hipMemcpyAsync(pin_arg + 16, d_argmax2, T * 4, hipMemcpyDeviceToHost, st));
         auto c2 = std::chrono::high_resolution_clock::now();
         CK(hipStreamSynchronize(st));
         auto c3 = std::chrono::high_resolution_clock::now();
@@ -607,43 +824,247 @@ struct Hon6T {
         th_launch += std::chrono::duration<double, std::milli>(c2 - c1).count();
         th_wait += std::chrono::duration<double, std::milli>(c3 - c2).count(); ++th_n;
         for (int t = 0; t < T; ++t) h_arg[t] = pin_arg[t];
+        if (fuse_mtp) for (int t = 0; t < T; ++t) mtp_arg[t] = sub_out ? sub_ids[pin_arg[16 + t]] : pin_arg[16 + t];
+    }
+    // 服务模式：对本次前向的 T 行 logits 采样（u 为每行的均匀随机数）
+    float * d_u = nullptr; int32_t * d_samp = nullptr; float * pin_u = nullptr; int32_t * pin_samp = nullptr;
+    void sample(int T, float temp, int top_k, float top_p, float min_p, const float * u, int32_t * outv) {
+        if (!d_u) { d_u = dalloc<float>(TMAX); d_samp = dalloc<int32_t>(TMAX); CK(hipHostMalloc(&pin_u, 64 * 4)); CK(hipHostMalloc(&pin_samp, 64 * 4)); }
+        for (int t = 0; t < T; ++t) pin_u[t] = u[t];
+        CK(hipMemcpyAsync(d_u, pin_u, T * 4, hipMemcpyHostToDevice, st));
+        k_sample<<<T, 1024, 0, st>>>(logits, n_vocab, n_vocab, temp, top_k, top_p, min_p, d_u, d_samp);
+        CK(hipMemcpyAsync(pin_samp, d_samp, T * 4, hipMemcpyDeviceToHost, st));
+        CK(hipStreamSynchronize(st));
+        for (int t = 0; t < T; ++t) outv[t] = pin_samp[t];
+    }
+    // 服务模式：新请求开始前把所有跨步状态清零（KV、索引器、DeltaNet 状态/卷积/待补记录、PLE 历史）
+    void reset(bool keep_mtp = false) {
+        CK(hipDeviceSynchronize());
+        for (size_t il = 0; il < ssm.size(); ++il) {
+            for (int s = 0; s <= TMAX; ++s) {
+                if (ssm[il][s]) CK(hipMemsetAsync(ssm[il][s], 0, (size_t) ssm_nv * ssm_d * ssm_d * 4, st));
+                if (conv[il][s]) CK(hipMemsetAsync(conv[il][s], 0, (size_t) 3 * conv_ch * 4, st));
+            }
+            if (gdn_pend[il]) CK(hipMemsetAsync(gdn_pend[il], 0, (size_t) TMAX * ssm_nv * 257 * 4, st));
+        }
+        for (size_t il = 0; il < kc.size(); ++il) {
+            if (keep_mtp && (int) il == il_mtp) continue;
+            if (kc[il]) CK(hipMemsetAsync(kc[il], 0, (size_t) n_ctx * n_head_kv * head_dim * 2, st));
+            if (vc[il]) CK(hipMemsetAsync(vc[il], 0, (size_t) n_ctx * n_head_kv * head_dim * 2, st));
+            if (il < idx_raw.size() && idx_raw[il]) CK(hipMemsetAsync(idx_raw[il], 0, (size_t) n_ctx * idx_dim * 4, st));
+            if (il < idx_pool.size() && idx_pool[il]) CK(hipMemsetAsync(idx_pool[il], 0, (size_t) (n_ctx / kpool + 1) * idx_dim * 4, st));
+            if (il < idx_pool16.size() && idx_pool16[il]) CK(hipMemsetAsync(idx_pool16[il], 0, (size_t) (n_ctx / kpool + 1) * idx_dim * 2, st));
+        }
+        if (ple_layer >= 0) {
+            const int hist = (hp.ple_conv_kernel - 1) * hp.ple_ngram_size;
+            CK(hipMemsetAsync(ple_hist, 0, (size_t) hist * HD * 4, st)); CK(hipMemsetAsync(ple_hist_bak, 0, (size_t) hist * HD * 4, st));
+        }
+        CK(hipStreamSynchronize(st));
+        hist_tok.clear(); pos = 0; slot = 0; npend = 0;
+    }
+    // 从 llama.cpp 上下文迁移状态（它已读完 toks 这 n 个 token，单序列、从位置 0 开始）。
+    // 布局不确定的三处用开关：xs 1=DeltaNet 状态按头转置，2=卷积历史转置，4=PLE 历史转置
+    // 从 llama.cpp 上下文迁移序列 seq 的状态（它已读完 toks 这 n 个 token，位置 0..n-1）。
+    // 布局（12-07 用拆分 PPL 验证）：KV/索引器按「位置→格子」收集；DeltaNet 状态直接拷；卷积历史要转置（xs&2）；PLE 历史直接拷
+    int32_t * d_cellmap = nullptr; int cellmap_cap = 0;
+    int import_llama(llama_context * lctx, const std::vector<int32_t> & toks, int xs = 2, int seq = 0) {
+        reset(true);   // MTP 层的 KV 由读入时的 mtp_fill 填，迁移不动它
+        const int n = (int) toks.size();
+        if (n >= n_ctx) { fprintf(stderr, "hon6t：迁移 %d 个超过上下文 %d\n", n, n_ctx); return -1; }
+        auto * mem = dynamic_cast<llama_memory_hybrid_idx *>(llama_get_memory(lctx));
+        if (!mem) { fprintf(stderr, "hon6t：上下文内存不是 hybrid_idx\n"); return -1; }
+        const int kvd = n_head_kv * head_dim;
+        auto * kv = mem->get_mem_attn();
+        // 位置 → 格子
+        const auto & cells = kv->get_cells(seq);
+        std::vector<int32_t> cmap(n, -1);
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (cells.is_empty(i) || !cells.seq_has(i, seq)) continue;
+            const llama_pos p = cells.pos_get(i);
+            if (p >= 0 && p < n) cmap[p] = (int32_t) i;
+        }
+        for (int p = 0; p < n; ++p) if (cmap[p] < 0) { fprintf(stderr, "hon6t：位置 %d 在 KV 里找不到\n", p); return -1; }
+        if (n > cellmap_cap) { if (d_cellmap) CK(hipFree(d_cellmap)); cellmap_cap = std::max(n, 4096) * 2; CK(hipMalloc(&d_cellmap, (size_t) cellmap_cap * 4)); }
+        CK(hipMemcpyAsync(d_cellmap, cmap.data(), (size_t) n * 4, hipMemcpyHostToDevice, st));
+        const uint32_t strm = kv->seq_to_stream[seq];
+        int n_attn = 0;
+        for (auto & L : kv->layers) {
+            const int il = (int) L.il;
+            if (il >= (int) kc.size() || !kc[il] || il == il_mtp) continue;
+            ggml_tensor * K = L.k_stream.empty() ? L.k : L.k_stream[strm], * Vt = L.v_stream.empty() ? L.v : L.v_stream[strm];
+            if (!K || !Vt || K->type != GGML_TYPE_F16 || Vt->type != GGML_TYPE_F16) { fprintf(stderr, "hon6t：KV 不是 f16\n"); return -1; }
+            if (kv->v_trans) { fprintf(stderr, "hon6t：V 是转置存的，暂不支持（请开 flash attention）\n"); return -1; }
+            const int64_t blocks = ((int64_t) n * kvd + 255) / 256;
+            k_gather_rows_h<<<blocks, 256, 0, st>>>((const __half *) K->data, (int64_t) (K->nb[1] / 2), d_cellmap, n, kvd, kc[il]);
+            k_gather_rows_h<<<blocks, 256, 0, st>>>((const __half *) Vt->data, (int64_t) (Vt->nb[1] / 2), d_cellmap, n, kvd, vc[il]);
+            ++n_attn;
+        }
+        auto * ic = mem->get_mem_idx();
+        int n_idx = 0;
+        if (ic) for (auto & L : ic->layers) {
+            const int il = (int) L.il;
+            if (il >= (int) idx_raw.size() || !idx_raw[il] || il == il_mtp) continue;
+            ggml_tensor * K = L.k_stream.empty() ? L.k : L.k_stream[ic->seq_to_stream[seq]];
+            if (!K || K->type != GGML_TYPE_F16) { fprintf(stderr, "hon6t：索引器缓存类型 %s 暂不支持\n", K ? ggml_type_name(K->type) : "空"); return -1; }
+            k_idx_import<<<((int64_t) n * idx_dim + 255) / 256, 256, 0, st>>>((const __half *) K->data, (int64_t) (K->nb[1] / 2), idx_dim, n, kpool,
+                                                                           idx_raw[il], idx_pool[il], idx_pool16[il], d_cellmap);
+            ++n_idx;
+        }
+        auto * rc = mem->get_mem_recr();
+        const int row = rc->cells[seq].tail;
+        if (row < 0) { fprintf(stderr, "hon6t：递归状态找不到序列 %d\n", seq); return -1; }
+        int n_rs = 0;
+        for (int il = 0; il < (int) ssm.size() && il < (int) rc->s_l.size(); ++il) {
+            if (!ssm[il][0] || !rc->s_l[il]) continue;
+            const ggml_tensor * S = rc->s_l[il], * Rt = rc->r_l[il];
+            if (S->type != GGML_TYPE_F32 || Rt->type != GGML_TYPE_F32) { fprintf(stderr, "hon6t：递归状态不是 f32\n"); return -1; }
+            const int64_t ns = (int64_t) ssm_nv * ssm_d * ssm_d;
+            const float * sp = (const float *) ((const char *) S->data + (size_t) row * S->nb[1]);
+            const float * rp = (const float *) ((const char *) Rt->data + (size_t) row * Rt->nb[1]);
+            if (xs & 1) k_transpose_f32<<<(ns + 255) / 256, 256, 0, st>>>(sp, ssm[il][0], ssm_d, ssm_d, ssm_nv);
+            else CK(hipMemcpyAsync(ssm[il][0], sp, ns * 4, hipMemcpyDeviceToDevice, st));
+            if (xs & 2) k_transpose_f32<<<(3 * conv_ch + 255) / 256, 256, 0, st>>>(rp, conv[il][0], 3, conv_ch, 1);
+            else CK(hipMemcpyAsync(conv[il][0], rp, (size_t) 3 * conv_ch * 4, hipMemcpyDeviceToDevice, st));
+            ++n_rs;
+        }
+        if (ple_layer >= 0 && ple_layer < (int) rc->p_l.size() && rc->p_l[ple_layer]) {
+            const int hist = (hp.ple_conv_kernel - 1) * hp.ple_ngram_size;
+            const ggml_tensor * P = rc->p_l[ple_layer];
+            const float * pp = (const float *) ((const char *) P->data + (size_t) row * P->nb[1]);
+            if (xs & 4) k_transpose_f32<<<((int64_t) hist * HD + 255) / 256, 256, 0, st>>>(pp, ple_hist, hist, HD, 1);
+            else CK(hipMemcpyAsync(ple_hist, pp, (size_t) hist * HD * 4, hipMemcpyDeviceToDevice, st));
+        }
+        CK(hipStreamSynchronize(st));
+        hist_tok = toks; pos = n; slot = 0; npend = 0;
+        if (getenv("HON6_VERBOSE")) fprintf(stderr, "hon6t：迁移 %d 个位置（序列 %d），注意力 %d 层、索引器 %d 层、递归 %d 层\n", n, seq, n_attn, n_idx, n_rs);
+        return 0;
+    }
+    // 从 llama.cpp 的 MTP 草稿上下文迁移 MTP 层的 KV / 索引器缓存（位置 0..n-1 中它有的格子；没有的位置保留 hon6t 自己算的）
+    int import_mtp(llama_context * dctx, int seq, int n) {
+        if (il_mtp < 0 || !dctx) return -1;
+        llama_memory_t mm = llama_get_memory(dctx);
+        llama_kv_cache * kv = nullptr, * ic = nullptr;
+        if (auto * hy = dynamic_cast<llama_memory_hybrid_idx *>(mm)) { kv = hy->get_mem_attn(); ic = hy->get_mem_idx(); }
+        else if (auto * hb = dynamic_cast<llama_memory_hybrid *>(mm)) kv = hb->get_mem_attn();
+        else kv = dynamic_cast<llama_kv_cache *>(mm);
+        if (!kv) { fprintf(stderr, "hon6t：草稿上下文的内存类型不认识\n"); return -1; }
+        const auto & cells = kv->get_cells(seq);
+        std::vector<int32_t> cmap(n, -1); int have = 0;
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            if (cells.is_empty(i) || !cells.seq_has(i, seq)) continue;
+            const llama_pos p = cells.pos_get(i);
+            if (p >= 0 && p < n) { cmap[p] = (int32_t) i; ++have; }
+        }
+        if (n > cellmap_cap) { if (d_cellmap) CK(hipFree(d_cellmap)); cellmap_cap = std::max(n, 4096) * 2; CK(hipMalloc(&d_cellmap, (size_t) cellmap_cap * 4)); }
+        CK(hipMemcpyAsync(d_cellmap, cmap.data(), (size_t) n * 4, hipMemcpyHostToDevice, st));
+        const int kvd = n_head_kv * head_dim;
+        int done = 0;
+        for (auto & L : kv->layers) {
+            if ((int) L.il != il_mtp && kv->layers.size() != 1) continue;
+            ggml_tensor * K = L.k_stream.empty() ? L.k : L.k_stream[kv->seq_to_stream[seq]], * Vt = L.v_stream.empty() ? L.v : L.v_stream[kv->seq_to_stream[seq]];
+            if (!K || !Vt || K->type != GGML_TYPE_F16 || Vt->type != GGML_TYPE_F16 || kv->v_trans) { fprintf(stderr, "hon6t：MTP 层 KV 格式不支持\n"); return -1; }
+            const int64_t blocks = ((int64_t) n * kvd + 255) / 256;
+            k_gather_rows_h<<<blocks, 256, 0, st>>>((const __half *) K->data, (int64_t) (K->nb[1] / 2), d_cellmap, n, kvd, kc[il_mtp]);
+            k_gather_rows_h<<<blocks, 256, 0, st>>>((const __half *) Vt->data, (int64_t) (Vt->nb[1] / 2), d_cellmap, n, kvd, vc[il_mtp]);
+            ++done;
+        }
+        if (ic) for (auto & L : ic->layers) {
+            if ((int) L.il != il_mtp && ic->layers.size() != 1) continue;
+            ggml_tensor * K = L.k_stream.empty() ? L.k : L.k_stream[ic->seq_to_stream[seq]];
+            if (!K || K->type != GGML_TYPE_F16) continue;
+            k_idx_import<<<((int64_t) n * idx_dim + 255) / 256, 256, 0, st>>>((const __half *) K->data, (int64_t) (K->nb[1] / 2), idx_dim, n, kpool,
+                                                                           idx_raw[il_mtp], idx_pool[il_mtp], idx_pool16[il_mtp], d_cellmap);
+            ++done;
+        }
+        CK(hipStreamSynchronize(st));
+        if (getenv("HON6_VERBOSE")) fprintf(stderr, "hon6t：MTP 层迁移 %d/%d 个位置，%d 份缓存\n", have, n, done);
+        return 0;
+    }
+    // 读入时给 MTP 层填 KV：hrows 是 llama.cpp 这批每个位置的残差（[n][HD]，设备指针），pos0 是第一行的位置，
+    // nexttok[j] 是位置 pos0+j+1 的 token（<0 表示还没有，即提示词末尾）。最后一行的残差留在 h_last 给生成第一步用
+    float * h_last = nullptr; int h_last_pos = -1;
+    void mtp_fill(const float * hrows, int pos0, int n, const int32_t * nexttok) {
+        if (il_mtp < 0 || n <= 0) return;
+        if (!h_last) h_last = dalloc<float>(HD);
+        if (getenv("HON6_VERBOSE")) { int nv = 0; while (nv < n && nexttok[nv] >= 0) ++nv; fprintf(stderr, "hon6t：mtp_fill 位置 %d..%d（有下一个 token 的 %d 个）\n", pos0, pos0 + n - 1, nv); }
+        for (int j0 = 0; j0 < n; j0 += TMAX) {
+            int T = std::min(TMAX, n - j0), Tv = 0;
+            while (Tv < T && nexttok[j0 + Tv] >= 0) ++Tv;
+            if (Tv > 0) {
+                CK(hipMemcpyAsync(res, hrows + (size_t) j0 * HD, (size_t) Tv * HD * 4, hipMemcpyDeviceToDevice, st));
+                mtp(res, nexttok + j0, Tv, pos0 + j0 + 1);
+            }
+        }
+        CK(hipMemcpyAsync(h_last, hrows + (size_t) (n - 1) * HD, (size_t) HD * 4, hipMemcpyDeviceToDevice, st));
+        CK(hipStreamSynchronize(st));
+        h_last_pos = pos0 + n - 1;
     }
     // 提交前 n 个 token（n ≤ 本次前向的 T）
     void commit(const int32_t * toks, int n, int T) {
         slot = (slot + n) % (TMAX + 1);
+        npend = n;
         if (ple_layer >= 0 && n < T) ple_rollback(n);
         hist_tok.insert(hist_tok.end(), toks, toks + n);
         pos += n;
     }
 
     // ---------- MTP：h[t]（残差，hc*n_embd）+ 下一个 token tok[t]，位置 p0+t；返回最后一个的贪心草稿，残差留在 res_m ----------
-    int32_t mtp(const float * h, const int32_t * toks, int T, int p0) {
+    // MTP 主体（在 run 的图里调用）：per_row 时对 T 行都出草稿（d_argmax2），否则只出最后一行（d_argmax[0]）
+    void mtp_core(const float * h, int T, bool per_row) {
         const int il = il_mtp;
         const auto & L = m.layers[il];
+        pf_next = 0;
+        if (m.tok_embd->type == GGML_TYPE_IQ4_NL) k_embed_iq4nl<<<T, 256, 0, st>>>((const uint8_t *) m.tok_embd->data, rb(m.tok_embd), d_tok, NE, emb, 1);
+        else k_embed_q4K<<<T, 256, 0, st>>>((const uint8_t *) m.tok_embd->data, rb(m.tok_embd), d_tok, NE, emb, 1);
+        p_flush();
+        k3_mtp_in<<<T, 256, 0, st>>>(emb, h, (const float *) L.nextn.enorm->data, (const float *) L.nextn.hnorm->data, eh16, eps);
+        R = res_m;
+        for (int t = 0; t < T; ++t)
+            mv_group(4, {seg(L.nextn.eh_proj, NE, res_m + (size_t) t * HD, NE)}, nullptr, eh16 + (size_t) t * HC * 2 * NE, 2 * NE);
+        hc_mix(T, L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_up, true);
+        layer_attn(T, il);
+        hc_mix(T, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, true);
+        layer_ffn(T, il);
+        const int TH = per_row ? T : 1;
+        R = per_row ? res_m : res_m + (size_t) (T - 1) * HD;
+        hc_mix(TH, L.nextn.hc_head_norm, L.nextn.hc_head_down, L.nextn.hc_head_up, false);
+        R = res_m; pf_next = -1;
+        p_flush();
+        unsigned long long * am = d_amax;
+        if (per_row) d_amax = d_amax2;
+        k3_amax_reset<<<1, 32, 0, st>>>(d_amax, TH);
+        if (sub_out) mv_group(TH, {Mv3Seg{sub_out, rb(m.output), n_sub, (int) m.output->type, EPI_ARGMAX, logits, n_sub, 1.f, 2}}, mixed, mixed16, NE);
+        else mv_group(TH, {seg(m.output, n_vocab, logits, n_vocab, EPI_ARGMAX)}, mixed, mixed16, NE);
+        p_flush();
+        k3_amax_read<<<1, 32, 0, st>>>(d_amax, per_row ? d_argmax2 : d_argmax, TH);
+        d_amax = am;
+    }
+    // 设备端连猜 n 个草稿：第一次用 h 的 T 行 + toks，之后每次用上一次的草稿和末行残差，整条链一个图、只同步一次
+    void mtp_chain(const float * h, const int32_t * toks, int T, int p0, int n, int32_t * out) {
+        upload(toks, T, p0);
+        const bool hm = h >= res_m && h < res_m + (size_t) TMAX * HD;
+        const int key = 100000 + n * 10000 + T * 100 + (hm ? 50 : 0) + (int) ((h - (hm ? res_m : res)) / HD);
+        run(key, [&] {
+            ev_i = 0;
+            mtp_core(h, T, false);
+            k_chain_take<<<1, 1, 0, st>>>(d_argmax, d_subids, d_chain, 0, d_tok, d_pos, T);
+            for (int k = 1; k < n; ++k) {
+                mtp_core(res_m + (size_t) (k == 1 ? T - 1 : 0) * HD, 1, false);
+                k_chain_take<<<1, 1, 0, st>>>(d_argmax, d_subids, d_chain, k, d_tok, d_pos, 1);
+            }
+            join_prefetch();
+        });
+        CK(hipMemcpyAsync(pin_arg, d_chain, n * 4, hipMemcpyDeviceToHost, st));
+        CK(hipStreamSynchronize(st));
+        for (int k = 0; k < n; ++k) out[k] = pin_arg[k];
+    }
+    int32_t mtp(const float * h, const int32_t * toks, int T, int p0) {
         upload(toks, T, p0);
         const bool hm = h >= res_m && h < res_m + (size_t) TMAX * HD;
         const int key = 1000 + T * 100 + (hm ? 50 : 0) + (int) ((h - (hm ? res_m : res)) / HD);
         run(key, [&] {
-            ev_i = 0; pf_next = 0;
-            k_embed_q4K<<<T, 256, 0, st>>>((const uint8_t *) m.tok_embd->data, rb(m.tok_embd), d_tok, NE, emb, 1);
-            p_flush();
-            k3_mtp_in<<<T, 256, 0, st>>>(emb, h, (const float *) L.nextn.enorm->data, (const float *) L.nextn.hnorm->data, eh16, eps);
-            R = res_m;
-            for (int t = 0; t < T; ++t)
-                mv_group(4, {seg(L.nextn.eh_proj, NE, res_m + (size_t) t * HD, NE)}, nullptr, eh16 + (size_t) t * HC * 2 * NE, 2 * NE);
-            hc_mix(T, L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_up, true);
-            layer_attn(T, il);
-            hc_mix(T, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, true);
-            layer_ffn(T, il);
-            R = res_m + (size_t) (T - 1) * HD;
-            hc_mix(1, L.nextn.hc_head_norm, L.nextn.hc_head_down, L.nextn.hc_head_up, false);
-            R = res_m; pf_next = -1;
-            p_flush();
-            k3_amax_reset<<<1, 32, 0, st>>>(d_amax, 1);
-            if (sub_out) mv_group(1, {Mv3Seg{sub_out, rb(m.output), n_sub, (int) m.output->type, EPI_ARGMAX, logits, n_sub, 1.f, 2}}, mixed, mixed16, NE);
-            else mv_group(1, {seg(m.output, n_vocab, logits, n_vocab, EPI_ARGMAX)}, mixed, mixed16, NE);
-            p_flush();
-            k3_amax_read<<<1, 32, 0, st>>>(d_amax, d_argmax, 1);
+            ev_i = 0;
+            mtp_core(h, T, false);
             join_prefetch();
         });
         CK(hipMemcpyAsync(pin_arg, d_argmax, 4, hipMemcpyDeviceToHost, st));
@@ -652,8 +1073,247 @@ struct Hon6T {
     }
 };
 
-#define HON6_TSW_MAIN(T, EXPR) switch (T) { case 1: { constexpr int TT = 1; EXPR; } break; case 2: { constexpr int TT = 2; EXPR; } break; \
-                                            case 3: { constexpr int TT = 3; EXPR; } break; default: { constexpr int TT = 4; EXPR; } break; }
+#define HON6_TSW_MAIN(T, EXPR) HON6_TSW(T, EXPR)
+
+// ================= 服务模式：生成函数（读入 + 自适应草稿 + 采样验证） =================
+struct GenOpts { int max_tokens = 1024; float temp = 0.f, top_p = 1.f, min_p = 0.f; int top_k = 0; uint64_t seed = 0; };
+struct GenResult { std::vector<int32_t> toks; std::string finish = "length"; int n_prompt = 0, steps = 0, accepted = 0; double prompt_ms = 0, gen_ms = 0; };
+// 投机生成循环：状态里已有 h.pos 个位置，next 是已经交出、尚未进状态的 token；每产出一个 token 调 cb，cb 返回 false 停止。
+// has_res：h.res 最后一行是 next 前一个位置的残差（自己读入时有；从 llama.cpp 迁移时没有，第一步不出 MTP 草稿）
+struct LoopStats { int steps = 0, accepted = 0; };
+template <typename CB>
+static LoopStats hon6_decode_loop(Hon6T & h, int32_t next, bool has_res, const GenOpts & o, CB cb) {
+    LoopStats S;
+    const bool samp = o.temp > 0.f, has_mtp = h.il_mtp >= 0;
+    std::mt19937_64 rng(o.seed ? o.seed : std::random_device{}());
+    std::uniform_real_distribution<float> U(0.f, 1.f);
+    auto pick = [&](int T, const int32_t * argmax, int32_t * y) {
+        if (!samp) { for (int t = 0; t < T; ++t) y[t] = argmax[t]; return; }
+        float u[TMAX]; for (int t = 0; t < T; ++t) u[t] = U(rng);
+        h.sample(T, o.temp, o.top_k, o.top_p, o.min_p, u, y);
+    };
+    int32_t draft[TMAX] = {0}; int nd = 0;
+    if (has_mtp && has_res) { draft[0] = h.mtp(h.res + (size_t) ((h.pos - 1) % TMAX) * HD, &next, 1, h.pos); nd = 1; }
+    else if (has_mtp && h.h_last && h.h_last_pos == h.pos - 1) {   // 迁移来的状态：用读入时留下的最后一个位置的残差
+        CK(hipMemcpyAsync(h.res, h.h_last, (size_t) HD * 4, hipMemcpyDeviceToDevice, h.st));
+        draft[0] = h.mtp(h.res, &next, 1, h.pos); nd = 1;
+    }
+    const int pld_min = 4, pld_max = 8; int pld_g = 0;
+    auto pld = [&](int32_t nxt, int32_t * d) -> int {
+        const auto & H = h.hist_tok; const int L = (int) H.size() + 1;
+        auto at = [&](int i) { return i == L - 1 ? nxt : H[i]; };
+        for (int g = std::min(pld_max, L - 1); g >= pld_min; --g)
+            for (int i = L - 1 - g; i >= 0; --i) {
+                bool ok = true;
+                for (int j = 0; j < g && ok; ++j) ok = at(i + j) == at(L - g + j);
+                if (!ok) continue;
+                int k = 0; while (k < TMAX - 1 && i + g + k < L) { d[k] = at(i + g + k); ++k; }
+                if (k > 0) { pld_g = g; return k; }
+            }
+        return 0;
+    };
+    double st_ms[TMAX + 1] = {0, 13.7, 16.8, 20.0, 23.7, 27.0, 30.3, 33.6, 36.9, 40.0, 43.0, 46.0, 49.0, 52.0, 55.0, 58.0, 61.0}; int st_n[TMAX + 1] = {0};
+    double bk_prop[9][TMAX] = {}, bk_acc[9][TMAX] = {};
+    auto prior = [&](int b) { return b == 0 ? 0.7 : (b % 2 == 1 ? 0.97 : 0.35); };
+    auto pacc = [&](int b, int j) { return (bk_acc[b][j] + prior(b)) / (bk_prop[b][j] + 1.0); };
+    auto choose = [&](int b, int kmax, int & kbest) {
+        double best = 1.0 / st_ms[1], e = 1.0, pr = 1.0; kbest = 0;
+        for (int k = 1; k <= kmax; ++k) { pr *= pacc(b, k - 1); e += pr; const double v = e / st_ms[k + 1]; if (v > best) { best = v; kbest = k; } }
+        return best;
+    };
+    auto plan = [&](int & cur_b) {   // 选草稿：猜词 vs MTP
+        cur_b = 0;
+        int32_t pd[TMAX]; const int k = pld(next, pd);
+        int km = 0, kp = 0; double vm = -1, vp = -1;
+        if (nd > 0) vm = choose(0, nd, km);
+        int bp = 0;
+        if (k > 0) { bp = std::max(1, std::min(1 + 2 * (std::min(pld_g, 5) - pld_min > 3 ? 3 : std::min(pld_g, 5) - pld_min) + (nd > 0 && pd[0] == draft[0] ? 0 : 1), 7)); vp = choose(bp, k, kp); }
+        if (vp > vm && kp > 0) { for (int j = 0; j < kp; ++j) draft[j] = pd[j]; nd = kp; cur_b = bp; }
+        else nd = nd > 0 ? km : 0;
+    };
+    int cur_b = 0;
+    plan(cur_b);
+    for (;;) {
+        if (h.pos + 1 + nd >= h.n_ctx - 1) break;
+        int32_t in[TMAX]; in[0] = next;
+        for (int k = 0; k < nd; ++k) in[1 + k] = draft[k];
+        const int T = 1 + nd, p0 = h.pos;
+        int32_t arg[TMAX], y[TMAX];
+        auto q0 = std::chrono::high_resolution_clock::now();
+        h.forward(in, T, arg);
+        pick(T, arg, y);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - q0).count() + (has_mtp ? 0.85 : 0);
+        // 采样验证：逐位置从目标分布抽 y[t]，等于草稿才接受（草稿确定，输出分布与不投机一致）
+        int a = 0; while (a < nd && draft[a] == y[a]) ++a;
+        st_ms[T] = st_n[T] < 8 ? (st_ms[T] * (st_n[T] + 2) + ms) / (st_n[T] + 3) : 0.9 * st_ms[T] + 0.1 * ms; ++st_n[T];
+        for (int j = 0; j < nd && j <= a; ++j) { bk_prop[cur_b][j] += 1; if (j < a) bk_acc[cur_b][j] += 1; }
+        h.commit(in, a + 1, T);
+        S.accepted += a; ++S.steps;
+        bool going = true;
+        for (int k = 0; k <= a && going; ++k) going = cb(y[k]);
+        if (!going) break;
+        next = y[a];
+        nd = 0;
+        if (has_mtp) { int32_t nt[TMAX]; for (int k = 0; k <= a; ++k) nt[k] = y[k]; draft[0] = h.mtp(h.res, nt, a + 1, p0 + 1); nd = 1; }
+        plan(cur_b);
+    }
+    return S;
+}
+
+static GenResult hon6_generate(Hon6T & h, const llama_vocab * vocab, const std::vector<int32_t> & toks, const GenOpts & o) {
+    GenResult R; R.n_prompt = (int) toks.size();
+    const int n = (int) toks.size(), TP = TMAX;
+    std::mt19937_64 rng(o.seed ? o.seed + 1 : std::random_device{}());
+    std::uniform_real_distribution<float> U(0.f, 1.f);
+    h.reset();
+    auto t0 = std::chrono::high_resolution_clock::now();
+    int32_t next = 0;
+    for (int i = 0; i < n; i += TP) {
+        const int T = std::min(TP, n - i);
+        int32_t arg[TMAX], y[TMAX];
+        h.forward(&toks[i], T, arg);
+        h.commit(&toks[i], T, T);
+        if (i + T >= n) {
+            if (o.temp > 0.f) { float u[TMAX]; for (int t = 0; t < T; ++t) u[t] = U(rng); h.sample(T, o.temp, o.top_k, o.top_p, o.min_p, u, y); }
+            else for (int t = 0; t < T; ++t) y[t] = arg[t];
+            next = y[T - 1];
+        }
+        if (h.il_mtp >= 0) {
+            int32_t nt[TMAX];
+            for (int t = 0; t < T; ++t) nt[t] = i + t + 1 < n ? toks[i + t + 1] : next;
+            h.mtp(h.res, nt, T, i + 1);
+        }
+    }
+    R.prompt_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+    auto emit = [&](int32_t tk) -> bool {
+        if (llama_vocab_is_eog(vocab, tk)) { R.finish = "stop"; return false; }
+        R.toks.push_back(tk);
+        if ((int) R.toks.size() >= o.max_tokens) { R.finish = "length"; return false; }
+        return true;
+    };
+    auto g0 = std::chrono::high_resolution_clock::now();
+    if (emit(next)) { const LoopStats L = hon6_decode_loop(h, next, true, o, emit); R.steps = L.steps; R.accepted = L.accepted; }
+    R.gen_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - g0).count();
+    return R;
+}
+
+// ================= C 接口（hon6rt 共享库，给 llama-server 用） =================
+extern "C" {
+struct hon6rt_sampling { float temp; int top_k; float top_p; float min_p; uint64_t seed; };
+void * hon6rt_create(const llama_model * model, int n_ctx) {
+    try { return new Hon6T(*model, n_ctx); } catch (const std::exception & e) { fprintf(stderr, "hon6rt：创建失败 %s\n", e.what()); return nullptr; }
+}
+int hon6rt_n_ctx(void * h) { return ((Hon6T *) h)->n_ctx; }
+int hon6rt_import(void * h, llama_context * lctx, int seq, const int32_t * toks, int n) {
+    return ((Hon6T *) h)->import_llama(lctx, std::vector<int32_t>(toks, toks + n), 2, seq);
+}
+// 从迁移来的状态接着生成：first 已交出；每产出一个 token 调 cb(tok, ud)，返回 false 停止。返回产出个数，stats 可空（步数、接受数）
+int hon6rt_generate(void * hp, int32_t first, const hon6rt_sampling * s, bool (*cb)(int32_t, void *), void * ud, int * steps, int * accepted) {
+    Hon6T & h = *(Hon6T *) hp;
+    GenOpts o; o.temp = s->temp; o.top_k = s->top_k; o.top_p = s->top_p; o.min_p = s->min_p; o.seed = s->seed;
+    int cnt = 0;
+    const LoopStats L = hon6_decode_loop(h, first, false, o, [&](int32_t t) { ++cnt; return cb(t, ud); });
+    if (steps) *steps = L.steps;
+    if (accepted) *accepted = L.accepted;
+    return cnt;
+}
+// 读入时填 MTP 层 KV：rows 是 h_nextn 设备缓冲里这批的起始行
+void hon6rt_mtp_fill(void * hp, llama_context * lctx, int row0, int pos0, int n, const int32_t * nexttok) {
+    ggml_tensor * t = lctx->get_h_nextn_dev();
+    if (!t || !t->data) { static int w = 0; if (w++ < 3) fprintf(stderr, "hon6rt：h_nextn 设备缓冲为空（t=%p）\n", (void *) t); return; }
+    ((Hon6T *) hp)->mtp_fill((const float *) t->data + (size_t) row0 * t->ne[0], pos0, n, nexttok);
+}
+int hon6rt_import_mtp(void * h, llama_context * dctx, int seq, int n) { return ((Hon6T *) h)->import_mtp(dctx, seq, n); }
+void hon6rt_free(void * h) { delete (Hon6T *) h; }
+}
+
+static std::string hon6_detok(const llama_vocab * vocab, const std::vector<int32_t> & t) {
+    std::string s;
+    for (int32_t k : t) { char buf[512]; const int l = llama_token_to_piece(vocab, k, buf, sizeof buf, 0, false); if (l > 0) s.append(buf, l); }
+    return s;
+}
+
+// ================= 服务模式：OpenAI 兼容接口（写作服务用：非流式、system+user、温度/top_p/min_p、关思维链） =================
+static int hon6_serve(Hon6T & h, const llama_vocab * vocab, int port, const std::string & model_id) {
+    using json = nlohmann::json;
+    httplib::Server svr;
+    std::mutex mu;   // 单槽：请求串行
+    auto err = [](httplib::Response & res, int code, const std::string & msg) {
+        res.status = code;
+        res.set_content(json{{"error", {{"message", msg}, {"type", code == 400 ? "invalid_request_error" : "server_error"}}}}.dump(), "application/json");
+    };
+    svr.Get("/health", [](const httplib::Request &, httplib::Response & res) { res.set_content("{\"status\":\"ok\"}", "application/json"); });
+    svr.Get("/v1/models", [&](const httplib::Request &, httplib::Response & res) {
+        res.set_content(json{{"object", "list"}, {"data", json::array({json{{"id", model_id}, {"object", "model"}, {"owned_by", "hon6"}}})}}.dump(), "application/json");
+    });
+    auto chat = [&](const httplib::Request & req, httplib::Response & res) {
+        json b;
+        try { b = json::parse(req.body); } catch (...) { return err(res, 400, "请求体不是合法 JSON"); }
+        if (b.value("stream", false)) return err(res, 400, "hon6t 服务暂不支持 stream=true");
+        bool think = true;
+        if (b.contains("chat_template_kwargs") && b["chat_template_kwargs"].contains("enable_thinking") && b["chat_template_kwargs"]["enable_thinking"].is_boolean())
+            think = b["chat_template_kwargs"]["enable_thinking"].get<bool>();
+        // 千问4 模板：先加推理强度 system，再逐条消息，最后 assistant + <think>（关思考时直接闭合）
+        std::string prompt = std::string("<|im_start|>system\nReasoning effort is set to ") + (think ? "high" : "off") + ".<|im_end|>\n";
+        if (!b.contains("messages") || !b["messages"].is_array()) return err(res, 400, "缺少 messages");
+        for (const auto & m : b["messages"]) {
+            const std::string role = m.value("role", "user");
+            std::string content;
+            const auto & c = m.contains("content") ? m["content"] : json();
+            if (c.is_string()) content = c.get<std::string>();
+            else if (c.is_array()) {
+                for (const auto & part : c) {
+                    const std::string ty = part.value("type", "");
+                    if (ty == "text") content += part.value("text", "");
+                    else return err(res, 400, "hon6t 服务不支持图片输入（视觉请求请改派别的提供商）");
+                }
+            }
+            prompt += "<|im_start|>" + role + "\n" + content + "<|im_end|>\n";
+        }
+        prompt += think ? "<|im_start|>assistant\n<think>" : "<|im_start|>assistant\n<think></think>";
+        GenOpts o;
+        o.max_tokens = b.value("max_tokens", b.value("max_completion_tokens", 4096));
+        o.temp = b.value("temperature", 0.8f); o.top_p = b.value("top_p", 1.f); o.min_p = b.value("min_p", 0.f);
+        if (b.contains("seed") && b["seed"].is_number_integer()) o.seed = b["seed"].get<uint64_t>();
+        std::lock_guard<std::mutex> lk(mu);
+        std::vector<llama_token> toks(prompt.size() + 16);
+        const int nt = llama_tokenize(vocab, prompt.c_str(), (int32_t) prompt.size(), toks.data(), (int32_t) toks.size(), false, true);
+        if (nt < 0) return err(res, 400, "分词失败");
+        toks.resize(nt);
+        if (nt + 16 >= h.n_ctx) return err(res, 400, "提示词 " + std::to_string(nt) + " token 超过上下文 " + std::to_string(h.n_ctx));
+        o.max_tokens = std::max(1, std::min(o.max_tokens, h.n_ctx - nt - 32));
+        GenResult R;
+        try { R = hon6_generate(h, vocab, std::vector<int32_t>(toks.begin(), toks.end()), o); }
+        catch (const std::exception & e) { return err(res, 500, e.what()); }
+        std::string text = hon6_detok(vocab, R.toks), reasoning;
+        if (think) {
+            const size_t e = text.find("</think>");
+            if (e != std::string::npos) { reasoning = text.substr(0, e); text = text.substr(e + 8); }
+            else { reasoning = text; text.clear(); }
+        }
+        while (!text.empty() && (text[0] == '\n')) text.erase(0, 1);
+        json msg{{"role", "assistant"}, {"content", text}};
+        if (think) msg["reasoning_content"] = reasoning;
+        const int nc = (int) R.toks.size();
+        json out{{"id", "chatcmpl-hon6-" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count())},
+                 {"object", "chat.completion"}, {"created", (long long) std::time(nullptr)}, {"model", b.value("model", model_id)},
+                 {"choices", json::array({json{{"index", 0}, {"message", msg}, {"finish_reason", R.finish}}})},
+                 {"usage", {{"prompt_tokens", R.n_prompt}, {"completion_tokens", nc}, {"total_tokens", R.n_prompt + nc}}},
+                 {"timings", {{"prompt_n", R.n_prompt}, {"prompt_ms", R.prompt_ms}, {"prompt_per_second", R.n_prompt / std::max(1e-3, R.prompt_ms / 1e3)},
+                              {"predicted_n", nc}, {"predicted_ms", R.gen_ms}, {"predicted_per_second", nc / std::max(1e-3, R.gen_ms / 1e3)},
+                              {"draft_n", R.steps}, {"draft_n_accepted", R.accepted}}}};
+        fprintf(stderr, "hon6s：提示 %d（%.0f tok/s），生成 %d（%.1f tok/s，%d 步），结束 %s\n", R.n_prompt, R.n_prompt / std::max(1e-3, R.prompt_ms / 1e3),
+                nc, nc / std::max(1e-3, R.gen_ms / 1e3), R.steps, R.finish.c_str());
+        res.set_content(out.dump(), "application/json");
+    };
+    svr.Post("/v1/chat/completions", chat);
+    svr.Post("/chat/completions", chat);
+    svr.new_task_queue = [] { return new httplib::ThreadPool(4); };
+    fprintf(stderr, "hon6s：监听 127.0.0.1:%d，模型名 %s，上下文 %d\n", port, model_id.c_str(), h.n_ctx);
+    return svr.listen("127.0.0.1", port) ? 0 : 1;
+}
+
+#ifndef HON6RT_LIB
 int main(int argc, char ** argv) {
     const char * path = getenv("HON6_MODEL");
     if (!path || !*path) { fprintf(stderr, "请用环境变量 HON6_MODEL 指定 GGUF 模型路径 / set HON6_MODEL=/path/to/model.gguf\n"); return 1; }
@@ -699,6 +1359,63 @@ int main(int argc, char ** argv) {
         return 0;
     }
     Hon6T h(*model, getenv("HON6_CTX") ? atoi(getenv("HON6_CTX")) : 8192);
+    if (getenv("HON6_XFER_TEST")) {   // 状态迁移验证：llama.cpp 读前 n-1 个，迁移，两边各算最后一个 token 的输出比较
+        llama_context_params cp = llama_context_default_params();
+        cp.n_ctx = h.n_ctx; cp.n_batch = 4096; cp.n_ubatch = 4096; cp.n_seq_max = 1;
+        cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED; cp.type_k = GGML_TYPE_F16; cp.type_v = GGML_TYPE_F16;
+        llama_context * lctx = llama_init_from_model(model, cp);
+        if (!lctx) { fprintf(stderr, "建上下文失败\n"); return 1; }
+        const int ksplit = getenv("HON6_XFER_SPLIT") ? atoi(getenv("HON6_XFER_SPLIT")) : (int) toks.size() - 1;
+        std::vector<int32_t> pre(toks.begin(), toks.begin() + ksplit);
+        auto c0 = std::chrono::high_resolution_clock::now();
+        if (llama_decode(lctx, llama_batch_get_one(pre.data(), (int32_t) pre.size()))) { fprintf(stderr, "读入失败\n"); return 1; }
+        llama_synchronize(lctx);
+        auto c1 = std::chrono::high_resolution_clock::now();
+        fprintf(stderr, "llama.cpp 读入 %zu 个：%.0f tok/s\n", pre.size(), pre.size() / std::chrono::duration<double>(c1 - c0).count());
+        const int xs = atoi(getenv("HON6_XFER_TEST"));
+        if (xs < 0) {   // 基准：hon6t 自己读入
+            h.reset();
+            for (size_t i = 0; i < pre.size(); i += TMAX) { const int T = (int) std::min<size_t>(TMAX, pre.size() - i); int32_t ar2[TMAX]; h.forward(&pre[i], T, ar2); h.commit(&pre[i], T, T); }
+        } else if (h.import_llama(lctx, pre, xs, 0)) return 1;
+        if (getenv("HON6_XFER_PPL")) {   // 读入的是前 k 个（pre），hon6t 接着前向 toks[k..n-2]，给 toks[k+1..n-1] 打分
+            const int k = (int) pre.size(), nv = h.n_vocab;
+            std::vector<float> lg((size_t) TMAX * nv);
+            double nll = 0; int cnt = 0;
+            for (int i = k; i < (int) toks.size() - 1; i += TMAX) {
+                const int T = std::min(TMAX, (int) toks.size() - 1 - i);
+                int32_t a2[TMAX]; h.forward(&toks[i], T, a2);
+                CK(hipMemcpy(lg.data(), h.logits, (size_t) T * nv * 4, hipMemcpyDeviceToHost));
+                for (int t = 0; t < T; ++t) {
+                    const float * x = lg.data() + (size_t) t * nv; double mx = -1e30; for (int v = 0; v < nv; ++v) mx = std::max(mx, (double) x[v]);
+                    double se = 0; for (int v = 0; v < nv; ++v) se += exp(x[v] - mx);
+                    nll += -(x[toks[i + t + 1]] - mx - log(se)); ++cnt;
+                }
+                h.commit(&toks[i], T, T);
+            }
+            printf("拆分 PPL xs=%d：前 %d 个读入，后 %d 个 PPL %.4f\n", xs, k, cnt, exp(nll / cnt));
+            return 0;
+        }
+        int32_t last = toks.back();
+        if (llama_decode(lctx, llama_batch_get_one(&last, 1))) return 1;
+        const float * ref = llama_get_logits_ith(lctx, -1);
+        int32_t arg[TMAX];
+        h.forward(&last, 1, arg);
+        std::vector<float> got(h.n_vocab);
+        CK(hipMemcpy(got.data(), h.logits, (size_t) h.n_vocab * 4, hipMemcpyDeviceToHost));
+        int ar = 0, ag = 0; double md = 0, mr = 0;
+        for (int v = 0; v < h.n_vocab; ++v) { if (ref[v] > ref[ar]) ar = v; if (got[v] > got[ag]) ag = v; md = std::max(md, (double) fabs(ref[v] - got[v])); mr = std::max(mr, (double) fabs(ref[v])); }
+        // 概率 KL(ref‖got)
+        double mx1 = ref[ar], mx2 = got[ag], z1 = 0, z2 = 0;
+        for (int v = 0; v < h.n_vocab; ++v) { z1 += exp(ref[v] - mx1); z2 += exp(got[v] - mx2); }
+        double kl = 0; for (int v = 0; v < h.n_vocab; ++v) { const double p = exp(ref[v] - mx1) / z1, q = exp(got[v] - mx2) / z2; if (p > 1e-12) kl += p * log(p / std::max(q, 1e-30)); }
+        printf("迁移验证 xs=%d：argmax llama %d / hon6t %d，最大差 %.4f（logit 量级 %.2f），KL %.6f\n", xs, ar, ag, md, mr, kl);
+        return 0;
+    }
+    if (const char * sp = getenv("HON6_SERVE")) {   // 服务模式：HON6_SERVE=端口，HON6_MODEL_ID=模型名
+        const int rc = hon6_serve(h, vocab, atoi(sp), getenv("HON6_MODEL_ID") ? getenv("HON6_MODEL_ID") : "qwen4-35b");
+        llama_model_free(model);
+        return rc;
+    }
     // 长上下文测速：假定前面已有 P 个位置（K/V 为零，索引键随机），提示词接在后面
     if (const char * fp = getenv("HON6_FAKEPOS")) {
         const int P = atoi(fp);
@@ -728,6 +1445,15 @@ int main(int argc, char ** argv) {
                 double mx = -1e30; for (int v = 0; v < nv; ++v) mx = std::max(mx, (double) x[v]);
                 double se = 0; for (int v = 0; v < nv; ++v) se += exp(x[v] - mx);
                 nll += -(x[toks[i + t + 1]] - mx - log(se)); ++cnt;
+                if (getenv("HON6_PPL_DUMP")) fprintf(stderr, "位 %d %.6f\n", i + t, -(x[toks[i + t + 1]] - mx - log(se)));
+                if (getenv("HON6_GDN_DBG") && t == T - 1 && i < 4) {
+                    int il0 = 0; while (il0 < h.n_layer && !h.gdn_pend[il0]) ++il0;
+                    std::vector<float> sb((size_t) h.ssm_nv * h.ssm_d * h.ssm_d), pb((size_t) TMAX * h.ssm_nv * 257);
+                    CK(hipMemcpy(sb.data(), h.ssm[il0][0], sb.size() * 4, hipMemcpyDeviceToHost));
+                    CK(hipMemcpy(pb.data(), h.gdn_pend[il0], pb.size() * 4, hipMemcpyDeviceToHost));
+                    double cs = 0, cp = 0; for (float v : sb) cs += v; for (size_t q = 0; q < (size_t) h.ssm_nv * 257; ++q) cp += pb[q];
+                    fprintf(stderr, "步 %d 层 %d S和 %.9g 记录0和 %.9g decay0 %.9g\n", i, il0, cs, cp, pb[256]);
+                }
             }
             h.commit(&toks[i], T, T);
         }
@@ -744,6 +1470,7 @@ int main(int argc, char ** argv) {
         h.forward(&toks[i], T, arg);
         h.commit(&toks[i], T, T);
         next = arg[T - 1];
+        if (getenv("HON6_DBG") && (next < 0 || next >= h.n_vocab)) { fprintf(stderr, "读入块 %d（T=%d）argmax 非法：", i, T); for (int t = 0; t < T; ++t) fprintf(stderr, " %d", arg[t]); fprintf(stderr, "\n"); }
         if (h.il_mtp >= 0 && n_draft > 0) {
             int32_t nt[TMAX];
             for (int t = 0; t < T; ++t) nt[t] = i + t + 1 < n ? toks[i + t + 1] : next;
@@ -756,7 +1483,7 @@ int main(int argc, char ** argv) {
 
 
     if (getenv("HON6_BENCH_STEP")) {
-        int32_t in[TMAX] = {next, next, next, next}, y[TMAX];
+        int32_t in[TMAX], y[TMAX]; for (int i = 0; i < TMAX; ++i) in[i] = next;
         auto tm = [&](const char * name, auto fn) {
             fn(); fn();
             const int reps = 30;
@@ -765,7 +1492,7 @@ int main(int argc, char ** argv) {
             auto b = std::chrono::high_resolution_clock::now();
             printf("%-14s %.2f ms\n", name, std::chrono::duration<double, std::milli>(b - a).count() / reps);
         };
-        for (int T = 1; T <= 4; ++T) { char nm[32]; snprintf(nm, 32, "主前向 T=%d", T); tm(nm, [&] { h.forward(in, T, y); }); }
+        for (int T = 1; T <= TMAX; ++T) { char nm[32]; snprintf(nm, 32, "主前向 T=%d", T); tm(nm, [&] { h.forward(in, T, y); }); }
         for (int T = 1; T <= 3; ++T) { char nm[32]; snprintf(nm, 32, "MTP T=%d", T); tm(nm, [&] { h.mtp(h.res, in, T, h.pos); }); }
         return 0;
     }
@@ -811,9 +1538,50 @@ int main(int argc, char ** argv) {
         nd = 1;
         for (int k = 1; k < n_draft; ++k) { draft[k] = h.mtp(h.res_m, &draft[k - 1], 1, n + k); ++nd; }
     }
+    // 提示词查找（n-gram 猜词）：HON6_PLD=最短匹配,最长匹配（默认 2,6；0 关）。历史里找尾部 n 元组最近一次出现，
+    // 用它后面的 token 当草稿（最多 TMAX-1 个），没命中再用 MTP 草稿
+    int pld_min = 4, pld_max = 8;   // 12-07 扫过：4,8 最好，2,6 写作掉 8%
+    if (const char * e = getenv("HON6_PLD")) { pld_min = atoi(e); const char * c = strchr(e, ','); if (c) pld_max = atoi(c + 1); }
+    int pld_hits = 0, pld_acc = 0;
+    const bool pld_mc = getenv("HON6_PLD_MC") && atoi(getenv("HON6_PLD_MC"));   // MTP 草稿接 n-gram 续猜：实测不快，默认关
+    int pld_g = 0;   // 最近一次命中的匹配长度
+    auto pld = [&](int32_t nxt, int32_t * d) -> int {
+        if (pld_min <= 0) return 0;
+        const auto & H = h.hist_tok;
+        const int L = (int) H.size() + 1;
+        auto at = [&](int i) { return i == L - 1 ? nxt : H[i]; };
+        for (int g = std::min(pld_max, L - 1); g >= pld_min; --g) {
+            for (int i = L - 1 - g; i >= 0; --i) {   // 候选结尾 i+g-1 < L-1
+                bool ok = true;
+                for (int j = 0; j < g && ok; ++j) ok = at(i + j) == at(L - g + j);
+                if (!ok) continue;
+                int k = 0;
+                while (k < TMAX - 1 && i + g + k < L) { d[k] = at(i + g + k); ++k; }
+                if (k > 0) { pld_g = g; return k; }
+            }
+        }
+        return 0;
+    };
+    // 自适应：桶 = 草稿来源（0 MTP；1..8 = n-gram 匹配长度档 × 首词是否与 MTP 一致），按位置统计条件接受率；
+    // 步时按 T 在线平均。选使「期望产出 / 步时」最大的来源和长度（HON6_PLD_ADAPT=0 关，退回「命中就用满」）
+    const bool adapt = !getenv("HON6_PLD_ADAPT") || atoi(getenv("HON6_PLD_ADAPT"));
+    double st_ms[TMAX + 1] = {0, 13.7, 16.8, 20.0, 23.7, 27.0, 30.3, 33.6, 36.9, 40.0, 43.0, 46.0, 49.0, 52.0, 55.0, 58.0, 61.0}; int st_n[TMAX + 1] = {0};   // 步时初值故意偏乐观：让长草稿先被试到、学到接受率，实测步时在线修正
+    double bk_prop[9][TMAX] = {}, bk_acc[9][TMAX] = {};
+    static const double pr_pld = getenv("HON6_PR_PLD") ? atof(getenv("HON6_PR_PLD")) : 0.97, pr_n = getenv("HON6_PR_N") ? atof(getenv("HON6_PR_N")) : 1;   // 猜词草稿几乎全中：先验 0.97、伪计数 1（原 0.85/4 偏保守，写代码 +4%）
+    auto prior = [&](int b) { return b == 0 ? 0.7 : (b % 2 == 1 ? pr_pld : 0.35); };
+    auto pacc = [&](int b, int j) { return (bk_acc[b][j] + pr_n * prior(b)) / (bk_prop[b][j] + pr_n); };
+    int cur_b = 0;
+    auto choose = [&](int b, int kmax, int & kbest) {   // 返回该来源的最佳收益，kbest 为长度（0 表示不投机）
+        double best = 1.0 / st_ms[1], e = 1.0, pr = 1.0; kbest = 0;
+        for (int k = 1; k <= kmax; ++k) { pr *= pacc(b, k - 1); e += pr; const double v = e / st_ms[k + 1]; if (v > best) { best = v; kbest = k; } }
+        return best;
+    };
+    const bool chain_dev = !getenv("HON6_CHAIN_DEV") || atoi(getenv("HON6_CHAIN_DEV"));   // 多草稿时设备端连猜
+    const bool fuse_mtp = getenv("HON6_FUSE_MTP") && atoi(getenv("HON6_FUSE_MTP"));   // MTP 接在主前向的图里：每行都要算 MTP，实测不快，默认关
     int steps = 0, acc_total = 0;
     double tf = 0, tm_ = 0;
     out.push_back(next);
+    bool from_pld = false;
     auto g0 = std::chrono::high_resolution_clock::now();
     while ((int) out.size() < n_gen) {
         int32_t in[TMAX]; in[0] = next;
@@ -822,11 +1590,17 @@ int main(int argc, char ** argv) {
         const int p0 = h.pos;
         int32_t y[TMAX];
         auto q0 = std::chrono::high_resolution_clock::now();
-        h.forward(in, T, y);
+        const bool fuse = fuse_mtp && h.il_mtp >= 0 && n_draft == 1;
+        h.forward(in, T, y, fuse);
         auto q1 = std::chrono::high_resolution_clock::now();
         tf += std::chrono::duration<double, std::milli>(q1 - q0).count();
         int a = 0;
         while (a < nd && draft[a] == y[a]) ++a;
+        if (from_pld) { ++pld_hits; pld_acc += a; }
+        if (getenv("HON6_HIST")) fprintf(stderr, "步 草稿%d 接受%d 来源%s\n", nd, a, from_pld ? "猜词" : "MTP");
+        { const double ms = std::chrono::duration<double, std::milli>(q1 - q0).count() + (h.il_mtp >= 0 && n_draft > 0 ? 0.85 : 0);
+          st_ms[T] = st_n[T] < 8 ? (st_ms[T] * (st_n[T] + 2) + ms) / (st_n[T] + 3) : 0.9 * st_ms[T] + 0.1 * ms; ++st_n[T];
+          for (int j = 0; j < nd && j <= a; ++j) { bk_prop[cur_b][j] += 1; if (j < a) bk_acc[cur_b][j] += 1; } }
         h.commit(in, a + 1, T);
         for (int k = 0; k <= a; ++k) out.push_back(y[k]);
         acc_total += a; ++steps;
@@ -835,12 +1609,41 @@ int main(int argc, char ** argv) {
             int32_t nt[TMAX];
             for (int k = 0; k <= a; ++k) nt[k] = y[k];
             auto q2 = std::chrono::high_resolution_clock::now();
-            draft[0] = h.mtp(h.res, nt, a + 1, p0 + 1);
+            if (n_draft > 1 && chain_dev && !fuse) {
+                h.mtp_chain(h.res, nt, a + 1, p0 + 1, n_draft, draft);
+                tm_ += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - q2).count();
+                nd = n_draft;
+            } else {
+            draft[0] = fuse ? h.mtp_arg[a] : h.mtp(h.res, nt, a + 1, p0 + 1);
             tm_ += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - q2).count();
             nd = 1;
-            for (int k = 1; k < n_draft; ++k) {
+            }
+            for (int k = nd; k < n_draft; ++k) {
                 const float * hl = h.res_m + (size_t) (k == 1 ? a : 0) * HD;   // 上一次 MTP 最后一个 token 的残差
                 draft[k] = h.mtp(hl, &draft[k - 1], 1, p0 + a + 1 + k); ++nd;
+            }
+        }
+        from_pld = false; cur_b = 0;
+        {
+            int32_t pd[TMAX]; int k = pld(next, pd);
+            const bool has_mtp = h.il_mtp >= 0 && n_draft > 0;
+            // 猜词没接上时：把 MTP 猜的 token 接在末尾再查一次，查到就用「MTP 草稿 + 照抄后续」（桶 8）
+            int bucket_mc = -1;
+            if (k == 0 && has_mtp && pld_mc) {
+                h.hist_tok.push_back(next);
+                int32_t pc[TMAX]; const int k2 = pld(draft[0], pc);
+                h.hist_tok.pop_back();
+                if (k2 > 0) { pd[0] = draft[0]; for (int j = 0; j < k2 && j + 1 < TMAX - 1; ++j) pd[j + 1] = pc[j]; k = std::min(k2 + 1, TMAX - 1); bucket_mc = 8; }
+            }
+            if (k > 0 && !adapt) { for (int j = 0; j < k; ++j) draft[j] = pd[j]; nd = k; from_pld = true; }
+            else if (adapt) {
+                int km = 0, kp = 0; double vm = -1, vp = -1;
+                if (has_mtp) vm = choose(0, nd, km);
+                int bp = 0;
+                if (k > 0) { bp = bucket_mc >= 0 ? bucket_mc : std::min(1 + 2 * (std::min(pld_g, 5) - pld_min > 3 ? 3 : std::min(pld_g, 5) - pld_min) + (has_mtp && pd[0] == draft[0] ? 0 : 1), 7); vp = choose(bp, k, kp); }
+                if (vp > vm && kp > 0) { for (int j = 0; j < kp; ++j) draft[j] = pd[j]; nd = kp; from_pld = true; cur_b = bp; }
+                else if (has_mtp) { nd = km; cur_b = 0; }
+                else nd = 0;
             }
         }
     }
@@ -851,7 +1654,9 @@ int main(int argc, char ** argv) {
     const double sec = std::chrono::duration<double>(g1 - g0).count();
     printf("主机：上传+PLE %.3f ms，发射 %.3f ms，等待 %.3f ms（%d 次）\n", h.th_up / h.th_n, h.th_launch / h.th_n, h.th_wait / h.th_n, h.th_n);
     printf("每步：主前向 %.2f ms，MTP %.2f ms，合计 %.2f ms\n", tf / steps, tm_ / steps, sec * 1e3 / steps);
+    printf("猜词命中 %d 步，接受 %.2f 个/步\n", pld_hits, pld_hits ? (double) pld_acc / pld_hits : 0.0);
     printf("hon6t 生成 %.1f tok/s（%d 步，平均每步接受草稿 %.2f 个，草稿数 %d）\n", out.size() / sec, steps, steps ? (double) acc_total / steps : 0.0, n_draft);
     llama_model_free(model);
     return 0;
 }
+#endif // HON6RT_LIB

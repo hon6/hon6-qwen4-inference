@@ -59,7 +59,8 @@ static void mv(hipStream_t st, const ggml_tensor * w, int nrows, const float * x
     }
 }
 
-template <typename T> static T * dalloc(size_t n) { void * p; CK(hipMalloc(&p, n * sizeof(T))); CK(hipMemset(p, 0, n * sizeof(T))); return (T *) p; }
+// 清零走默认流且是异步的，计算流是非阻塞流、不会等它：必须同步，否则清零可能晚于第一次前向，冲掉刚写的状态（12-07 查出的随机错误）
+template <typename T> static T * dalloc(size_t n) { void * p; CK(hipMalloc(&p, n * sizeof(T))); CK(hipMemset(p, 0, n * sizeof(T))); CK(hipDeviceSynchronize()); return (T *) p; }
 
 struct Hon6 {
     const llama_model & m;

@@ -567,6 +567,9 @@ llama_context::llama_context(
             !model.has_tensor_overrides() &&
             cparams.moe_cache_size == 0; // not supported by the MoE cache
 
+        // hon6：单卡也开流水线（计算缓冲两份），CPU 准备下一批时 GPU 不用干等（HON6_PP=1）
+        if (getenv("HON6_PP") && atoi(getenv("HON6_PP")) != 0 && cparams.moe_cache_size == 0) pipeline_parallel = true;
+
         // pipeline parallelism requires support for async compute and events in all devices
         if (pipeline_parallel) {
             for (auto & backend : backends) {
@@ -1820,6 +1823,9 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    static const bool hon6_gt = getenv("HON6_GT") != nullptr;   // hon6：每批 CPU 各段耗时
+    const int64_t gt0 = hon6_gt ? ggml_time_us() : 0;
+    int64_t gt_b = 0, gt_al = 0, gt_in = 0;
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -1846,7 +1852,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         //const auto t_start_us = ggml_time_us();
 
+        const int64_t gtb0 = hon6_gt ? ggml_time_us() : 0;
         gf = model.build_graph(gparams);
+        if (hon6_gt) gt_b = ggml_time_us() - gtb0;
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
@@ -1856,7 +1864,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        const int64_t gta0 = hon6_gt ? ggml_time_us() : 0;
+        const bool alloc_ok = ggml_backend_sched_alloc_graph(sched.get(), gf);
+        if (hon6_gt) gt_al = ggml_time_us() - gta0;
+        if (!alloc_ok) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
@@ -1870,12 +1881,20 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //const auto t_start_us = ggml_time_us();
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
+        const int64_t gti0 = hon6_gt ? ggml_time_us() : 0;
         res->set_inputs(&ubatch);
+        if (hon6_gt) gt_in = ggml_time_us() - gti0;
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    const int64_t gtc0 = hon6_gt ? ggml_time_us() : 0;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (hon6_gt && ubatch.n_tokens > 1) {
+        const int64_t now = ggml_time_us();
+        fprintf(stderr, "hon6_gt n=%u：总 %.1f ms = 建图 %.1f + 分配 %.1f + 输入 %.1f + 提交 %.1f\n", ubatch.n_tokens, (now - gt0) / 1e3,
+            gt_b / 1e3, gt_al / 1e3, gt_in / 1e3, (now - gtc0) / 1e3);
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;

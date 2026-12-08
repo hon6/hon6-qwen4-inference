@@ -1,5 +1,5 @@
 // mv2 点积库测试：真实 GGUF 权重，对照 ggml CPU 反量化；带宽测试时轮换多份拷贝避开 Infinity Cache
-#include "hon6-mv2.cuh"
+#include "hon6-t.cuh"
 #include "ggml.h"
 #include "gguf.h"
 #include <cstdio>
@@ -37,10 +37,18 @@ template <int W, int T>
 __global__ void __launch_bounds__(256) k_test_t(const uint8_t * __restrict__ w, int64_t rb, int nrows, int nsb, const uint4 * __restrict__ xh, float * __restrict__ y) {
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     for (int r = blockIdx.x * 8 + wave; r < nrows; r += gridDim.x * 8) {
-        float acc[T]; wave_row_dot_t<W, T>(w + (int64_t) r * rb, nsb, xh, 0, acc);
+        float acc[T]; wave_row_dot_t<W, T>(w + (int64_t) r * rb, nsb, xh, nsb * 32, acc);
         float v = 0; for (int i = 0; i < T; ++i) v += wave_sum(acc[i]);
         if (lane == 0) y[r] = v;
     }
+}
+// WMMA 版：每块 16 行，结果写 y[t*nrows+row]
+template <int T>
+__global__ void __launch_bounds__(256) k_test_w(const uint8_t * __restrict__ w, int64_t rb, int nrows, int K, const _Float16 * __restrict__ x16, float * __restrict__ y) {
+    const int row0 = blockIdx.x * 16;
+    const float v = wmv_q4k_block<T>(w, rb, row0, nrows, K, x16);
+    const int m = threadIdx.x >> 4, n = threadIdx.x & 15;
+    if (n < T && row0 + m < nrows) y[(int64_t) n * nrows + row0 + m] = v;
 }
 __global__ void k_prep(const float * x, int K, uint4 * xh, float * s16) { stage_x(xh, s16, K, [&](int i) { return x[i]; }); }
 static uint4 * g_xh; static float * g_s16;
@@ -58,6 +66,8 @@ static void launch_t(int type, int grid, const uint8_t * w, int64_t rb, int nrow
         case GGML_TYPE_Q4_K: hipLaunchKernelGGL((k_test_t<12, T>), dim3(grid), dim3(256), 0, 0, w, rb, nrows, nsb, g_xh, y); break;
         case GGML_TYPE_Q5_K: hipLaunchKernelGGL((k_test_t<13, T>), dim3(grid), dim3(256), 0, 0, w, rb, nrows, nsb, g_xh, y); break;
         case GGML_TYPE_Q6_K: hipLaunchKernelGGL((k_test_t<14, T>), dim3(grid), dim3(256), 0, 0, w, rb, nrows, nsb, g_xh, y); break;
+        case GGML_TYPE_Q8_0: hipLaunchKernelGGL((k_test_t<8, T>), dim3(grid), dim3(256), 0, 0, w, rb, nrows, nsb, g_xh, y); break;
+        case GGML_TYPE_IQ4_XS: hipLaunchKernelGGL((k_test_t<23, T>), dim3(grid), dim3(256), 0, 0, w, rb, nrows, nsb, g_xh, y); break;
     }
 }
 template <int U>
@@ -93,7 +103,9 @@ int main(int argc, char ** argv) {
         std::vector<float> x(ncols); for (auto & v : x) v = (rand() / (float) RAND_MAX - 0.5f) * 4.f;
         float * dx, * dy; CK(hipMalloc(&dx, ncols * 4)); CK(hipMalloc(&dy, (size_t) nrows * 4));
         CK(hipMemcpy(dx, x.data(), ncols * 4, hipMemcpyHostToDevice));
-        launch<2>(t->type, 320, dw, rb, nrows, nsb, dx, dy); CK(hipDeviceSynchronize());
+        if (t->type == GGML_TYPE_IQ4_XS) { CK(hipMalloc(&g_xh, ncols * 2 * 8)); hipLaunchKernelGGL(k_prep, dim3(1), dim3(256), 0, 0, dx, ncols, g_xh, (float *) dy); launch_t<1>(t->type, 320, dw, rb, nrows, nsb, dy); }
+        else launch<2>(t->type, 320, dw, rb, nrows, nsb, dx, dy);
+        CK(hipDeviceSynchronize());
         std::vector<float> y(nrows); CK(hipMemcpy(y.data(), dy, nrows * 4, hipMemcpyDeviceToHost));
         const auto * tr = ggml_get_type_traits(t->type); std::vector<float> row(ncols);
         double max_rel = 0;
@@ -104,14 +116,37 @@ int main(int argc, char ** argv) {
             max_rel = std::max(max_rel, fabs(ref - y[r]) / (mag + 1e-9));
         }
         printf("%-34s %-5s %6d×%-5d %7.2fMB 误差 %.1e", n.c_str(), ggml_type_name(t->type), nrows, ncols, nbytes / 1e6, max_rel);
-        CK(hipMalloc(&g_xh, ncols * 2)); CK(hipMalloc(&g_s16, ncols / 16 * 4));
+        if (t->type == GGML_TYPE_Q4_K) {
+            const int TT = 8;
+            std::vector<float> xs((size_t) TT * ncols); for (auto & v : xs) v = (rand() / (float) RAND_MAX - 0.5f) * 4.f;
+            std::vector<_Float16> xh(xs.size()); for (size_t i = 0; i < xs.size(); ++i) xh[i] = (_Float16) xs[i];
+            _Float16 * dxh; float * dyw; CK(hipMalloc(&dxh, xh.size() * 2)); CK(hipMalloc(&dyw, (size_t) TT * nrows * 4));
+            CK(hipMemcpy(dxh, xh.data(), xh.size() * 2, hipMemcpyHostToDevice));
+            hipLaunchKernelGGL((k_test_w<TT>), dim3((nrows + 15) / 16), dim3(256), 0, 0, dw, rb, nrows, ncols, dxh, dyw); CK(hipDeviceSynchronize());
+            std::vector<float> yw((size_t) TT * nrows); CK(hipMemcpy(yw.data(), dyw, yw.size() * 4, hipMemcpyDeviceToHost));
+            double mr = 0, mean = 0; int cnt = 0;
+            for (int k = 0; k < 256; ++k) {
+                const int r = (int) ((int64_t) k * (nrows - 1) / 255);
+                tr->to_float(hw.data() + (int64_t) r * rb, row.data(), ncols);
+                for (int tt = 0; tt < TT; ++tt) {
+                    double ref = 0, mag = 0; for (int c = 0; c < ncols; ++c) { const double xv = (double) (float) xh[(size_t) tt * ncols + c]; ref += (double) row[c] * xv; mag += fabs(row[c] * xv); }
+                    const double e = fabs(ref - yw[(size_t) tt * nrows + r]) / (mag + 1e-9); mr = std::max(mr, e); mean += e; ++cnt;
+                }
+            }
+            printf(" WMMA 误差 最大 %.1e 平均 %.1e", mr, mean / cnt);
+            for (int rep = 0; rep < 2; ++rep) { CK(hipEventRecord(e0)); const int reps = 100;
+                for (int i = 0; i < reps; ++i) hipLaunchKernelGGL((k_test_w<TT>), dim3((nrows + 15) / 16), dim3(256), 0, 0, dw + nbytes * (i % ncopy), rb, nrows, ncols, dxh, dyw);
+                CK(hipEventRecord(e1)); CK(hipEventSynchronize(e1)); float ms; CK(hipEventElapsedTime(&ms, e0, e1)); if (rep) printf(" WMMA T8 %5.1f GB/s", nbytes / (ms * 1e6 / reps)); }
+            CK(hipFree(dxh)); CK(hipFree(dyw));
+        }
+        CK(hipMalloc(&g_xh, ncols * 2 * 8)); CK(hipMemset(g_xh, 0, ncols * 2 * 8)); CK(hipMalloc(&g_s16, ncols / 16 * 4));
         hipLaunchKernelGGL(k_prep, dim3(1), dim3(256), 0, 0, dx, ncols, g_xh, g_s16);
-        for (int grid : {320, 640}) for (int U : {11, 21, 22, 23, 24}) {
+        for (int grid : {640}) for (int U : {21, 22, 24, 26, 28}) {
             const int reps = 100; CK(hipEventRecord(e0));
             for (int i = 0; i < reps; ++i) { const uint8_t * w = dw + nbytes * (i % ncopy); if (U == 1) launch<1>(t->type, grid, w, rb, nrows, nsb, dx, dy); else if (U == 2) launch<2>(t->type, grid, w, rb, nrows, nsb, dx, dy);
                 else if (U == 11) launch_g<2>(t->type, grid, w, rb, nrows, nsb, dx, dy);
                 else if (U == 21) launch_t<1>(t->type, grid, w, rb, nrows, nsb, dy); else if (U == 22) launch_t<2>(t->type, grid, w, rb, nrows, nsb, dy);
-                else if (U == 23) launch_t<3>(t->type, grid, w, rb, nrows, nsb, dy); else launch_t<4>(t->type, grid, w, rb, nrows, nsb, dy); }
+                else if (U == 23) launch_t<3>(t->type, grid, w, rb, nrows, nsb, dy); else if (U == 24) launch_t<4>(t->type, grid, w, rb, nrows, nsb, dy); else if (U == 26) launch_t<6>(t->type, grid, w, rb, nrows, nsb, dy); else launch_t<8>(t->type, grid, w, rb, nrows, nsb, dy); }
             CK(hipEventRecord(e1)); CK(hipEventSynchronize(e1)); float ms; CK(hipEventElapsedTime(&ms, e0, e1));
             printf(" | g%d %s%d %5.1f", grid, U > 20 ? "T" : U > 10 ? "G" : "L", U % 10, nbytes / (ms * 1e6 / reps));
         }

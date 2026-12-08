@@ -1097,3 +1097,13 @@ void common_sampling_add_grammar_triggers(common_params_sampling & sampling, con
         throw std::runtime_error("Error: no triggers set for lazy grammar!");
     }
 }
+
+bool common_sampler_token_ok(struct common_sampler * gsmpl, llama_token token) {
+    if (!gsmpl || !gsmpl->grmr) {
+        return true;
+    }
+    llama_token_data td = { token, 0.0f, 0.0f };
+    llama_token_data_array arr = { &td, 1, -1, false };
+    llama_sampler_apply(gsmpl->grmr, &arr);
+    return arr.data[0].logit != -INFINITY;
+}

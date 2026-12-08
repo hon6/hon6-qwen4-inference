@@ -1,6 +1,8 @@
+#include <vector>
 // hon6：读入阶段稠密矩阵乘的 int8 WMMA GEMM（粗粒度缩放）
 // 权重首次使用时从 K 系列量化反量化，再按每行每 256 个 K 一个缩放量化成 int8，存成 WMMA 片段布局；
 // 激活每 token 每 256 个 K 一个缩放。主循环里整数累加 256 个 K 才做一次浮点缩放（gufo 是每 32 个一次）。
+#include "hon6-moe40.h"
 #include "common.cuh"
 #include "convert.cuh"
 #include "hon6-i8.cuh"
@@ -407,6 +409,31 @@ static bool hon6_xq_find(const void * key, int64_t N, int64_t K, int8_t ** q, fl
 }
 
 static bool hon6_i8_mul_mat_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+// ---- 行数刚超过 128 的倍数（如超连接降维 260 = 256 + 4 行注入）：主体 GEMM 只算整块，尾部几行单独算 ----
+// 尾行权重反量化成 f32 缓存（几行 × K），激活用已有的 int8 片段副本
+static std::unordered_map<const void *, float *> g_i8_tail;
+static __global__ void __launch_bounds__(256) hon6_i8_tail(const float * __restrict__ wt, int R, const int8_t * __restrict__ xq, const float * __restrict__ xs,
+        float * __restrict__ dst, int M, int m0, int K) {
+    const int t = blockIdx.x, tid = threadIdx.x, KB = K / 32, G = K / I8_GS;
+    __shared__ float red[16][8];
+    float acc[16];
+    for (int r = 0; r < R; ++r) acc[r] = 0.f;
+    for (int g = 0; g < G; ++g) {
+        const float sc = xs[(int64_t) t * G + g];
+        // 每线程管一个元素（I8_GS == 256 == blockDim）
+        const int k = g * I8_GS + tid;
+        const float xv = (float) xq[hon6_i8_off(t, k, KB)] * sc;
+        for (int r = 0; r < R; ++r) acc[r] += wt[(int64_t) r * K + k] * xv;
+    }
+    for (int r = 0; r < R; ++r) {
+        float v = acc[r];
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
+        if ((tid & 31) == 0) red[r][tid >> 5] = v;
+    }
+    __syncthreads();
+    if (tid < R) { float v = 0.f; for (int i = 0; i < 8; ++i) v += red[tid][i]; dst[(int64_t) t * M + m0 + tid] = v; }
+}
+
 bool hon6_i8_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     if (hon6_i8_mul_mat_impl(ctx, src0, src1, dst)) return true;
     hon6_i8_xq_materialize(src1->data, ctx.stream());
@@ -468,7 +495,31 @@ static bool hon6_i8_mul_mat_impl(ggml_backend_cuda_context & ctx, const ggml_ten
         const int64_t waves = Np * G;
         hon6_i8_quant<<<(waves * (I8_GS / 8) + 255) / 256, 256, 0, st>>>((const float *) src1->data, src1->nb[1] / sizeof(float), N, Np, K, xqp, xsp, 0);
     }
-    static const int swm = getenv("HON6_I8_SWM") ? atoi(getenv("HON6_I8_SWM")) : 4096;
+    static const int swm = getenv("HON6_I8_SWM") ? atoi(getenv("HON6_I8_SWM")) : 0;   // 12-07：全部按行块优先排网格，大批读入不掉速（32K ub8192 3113→3247）
+    // 尾行拆分：M = 整块 + 不超过 16 行（HON6_I8_TAIL=0 关）
+    static const bool tail_on = getenv("HON6_I8_TAIL") && atoi(getenv("HON6_I8_TAIL")) != 0;   // 默认关：尾行内核太慢，整体 -3.5%
+    const int tail = (int) (M % I8_BM);
+    float * wtail = nullptr;
+    if (tail_on && M > I8_BM && tail > 0 && tail <= 16 && I8_GS == 256 && M < swm && ggml_is_quantized(src0->type)) {
+        auto it = g_i8_tail.find(src0->data);
+        if (it != g_i8_tail.end()) wtail = it->second;
+        else {
+            hipStreamCaptureStatus cs;
+            to_fp32_cuda_t cv = ggml_get_to_fp32_cuda(src0->type);
+            if (cv && hipStreamIsCapturing(st, &cs) == hipSuccess && cs == hipStreamCaptureStatusNone) {
+                CUDA_CHECK(cudaMalloc(&wtail, (size_t) tail * K * sizeof(float)));
+                cv((const char *) src0->data + (M - tail) * src0->nb[1], wtail, (int64_t) tail * K, st);
+                g_i8_tail[src0->data] = wtail;
+            }
+        }
+    }
+    if (wtail) {
+        const dim3 grid((unsigned) (Np / I8_BN), (unsigned) ((M - tail) / I8_BM));
+        hon6_i8_gemm<I8_BM, I8_BN, I8_BK, I8_WM, I8_WN><<<grid, 256, 0, st>>>((const v4i *) w.q, w.s, (const v4i *) xqp, xsp,
+            (float *) dst->data, (int) M, (int) N, (int) K);
+        hon6_i8_tail<<<(unsigned) N, 256, 0, st>>>(wtail, tail, xqp, xsp, (float *) dst->data, (int) M, (int) (M - tail), (int) K);
+        return true;
+    }
     if (M >= swm) {
         const dim3 grid((unsigned) (w.m_pad / I8_BM), (unsigned) (Np / I8_BN));
         hon6_i8_gemm<I8_BM, I8_BN, I8_BK, I8_WM, I8_WN, 0, true><<<grid, 256, 0, st>>>((const v4i *) w.q, w.s, (const v4i *) xqp, xsp,
@@ -681,6 +732,62 @@ bool hon6_i8_moe_down(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         hon6_moe_wsum_h<8><<<T, 256, 0, st>>>(yh.get(), (const float *) dst->src[3]->data, (float *) dst->data, (int) H,
             shx ? (const float *) dst->src[4]->data : nullptr, shx ? (const float *) dst->src[5]->data : nullptr);
     }
+    return true;
+}
+
+// MoE 收尾并进 FFN 之后的超连接合并（参考 gufo HcCombineMoeF16）：MOE_DOWN 原样输出（op 参数 3=1）时把 f16 专家行
+// 写进常驻缓冲区，登记在这里，紧接着的 hc_post_norm 按 dst 地址认领
+static half * g_moe_raw = nullptr;
+static size_t g_moe_raw_n = 0;
+static hon6_moe_raw_t g_moe_pend {};
+const hon6_moe_raw_t * hon6_moe_raw_find(const void * dst) { return g_moe_pend.dst == dst ? &g_moe_pend : nullptr; }
+void hon6_moe_raw_clear() { g_moe_pend.dst = nullptr; }
+
+// hon6-moe40 用：f16 专家输出 → 加权求和（+共享专家）
+bool hon6_moe40_down_op(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    static const bool on = !getenv("HON6_MOE40") || atoi(getenv("HON6_MOE40")) != 0;
+    static const int minn = getenv("HON6_I8_MOEMIN") ? atoi(getenv("HON6_I8_MOEMIN")) : 512;
+    const ggml_tensor * x = dst->src[0], * ids = dst->src[1], * w = dst->src[2];
+    const int64_t T = ids->ne[1], U = ids->ne[0], E = w->ne[2], H = w->ne[1], F = w->ne[0];
+    if (!on || T < minn || U != 8 || ggml_get_op_params_i32(dst, 0) != 1 || !ggml_is_contiguous(w) || !ggml_is_contiguous(x)) return false;
+    cudaStream_t st = ctx.stream();
+    ggml_cuda_pool_alloc<char> scr(ctx.pool(), hon6_moe40_scratch(T, U, E, H, F));
+    const bool shx = ggml_get_op_params_i32(dst, 1) == 1;
+    const bool raw = ggml_get_op_params_i32(dst, 3) == 1 && !(shx && (dst->src[4]->nb[1] != (size_t) H * 4));
+    if (raw) {
+        const size_t n = (size_t) T * U * H;
+        hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
+        (void) hipStreamIsCapturing(st, &cs);
+        if (n > g_moe_raw_n && cs == hipStreamCaptureStatusNone) {
+            if (g_moe_raw) { CUDA_CHECK(cudaStreamSynchronize(st)); CUDA_CHECK(cudaFree(g_moe_raw)); }
+            CUDA_CHECK(cudaMalloc(&g_moe_raw, n * sizeof(half))); g_moe_raw_n = n;
+        }
+        if (n <= g_moe_raw_n) {
+            if (!hon6_moe40_down((int) w->type, w->data, x->data, hon6_moe_in_h16(dst), (const int32_t *) ids->data, ids->nb[1] / 4, g_moe_raw,
+                                 T, U, E, H, F, scr.get(), st)) return false;
+            g_moe_pend = hon6_moe_raw_t { dst->data, g_moe_raw, (const float *) dst->src[3]->data,
+                shx ? (const float *) dst->src[4]->data : nullptr, shx ? (const float *) dst->src[5]->data : nullptr, (int) T, (int) H };
+            if (getenv("HON6_MOEFUSE_DBG")) {
+                // 调试：照常把加权求和写进 dst，再用合并内核同式从专家行重算，比较
+                hon6_moe_wsum_h<8><<<T, 256, 0, st>>>(g_moe_raw, (const float *) dst->src[3]->data, (float *) dst->data, (int) H,
+                    shx ? (const float *) dst->src[4]->data : nullptr, shx ? (const float *) dst->src[5]->data : nullptr);
+                std::vector<float> a1((size_t) T * H); std::vector<half> y((size_t) T * 8 * H); std::vector<float> w8((size_t) T * 8), shv, sgv;
+                CUDA_CHECK(cudaStreamSynchronize(st));
+                cudaMemcpy(a1.data(), dst->data, a1.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(y.data(), g_moe_raw, y.size() * 2, cudaMemcpyDeviceToHost);
+                cudaMemcpy(w8.data(), dst->src[3]->data, w8.size() * 4, cudaMemcpyDeviceToHost);
+                fprintf(stderr, "moefuse_dbg T=%lld H=%lld w nb1=%zu sh=%d sg ne0=%lld nb1=%zu dst[0]=%g y[0]=%g\n", (long long) T, (long long) H,
+                    dst->src[3]->nb[1], shx, shx ? (long long) dst->src[5]->ne[0] : -1LL, shx ? dst->src[5]->nb[1] : 0, a1[0], __half2float(y[0]));
+                if (!getenv("HON6_MOEFUSE_DBG2")) g_moe_pend.dst = nullptr;   // 不走融合（DBG2 时保留，让合并内核比较）
+            }
+            return true;
+        }
+    }
+    ggml_cuda_pool_alloc<half> yh(ctx.pool(), (size_t) T * U * H);
+    if (!hon6_moe40_down((int) w->type, w->data, x->data, hon6_moe_in_h16(dst), (const int32_t *) ids->data, ids->nb[1] / 4, yh.get(),
+                         T, U, E, H, F, scr.get(), st)) return false;
+    hon6_moe_wsum_h<8><<<T, 256, 0, st>>>(yh.get(), (const float *) dst->src[3]->data, (float *) dst->data, (int) H,
+        shx ? (const float *) dst->src[4]->data : nullptr, shx ? (const float *) dst->src[5]->data : nullptr);
     return true;
 }
 

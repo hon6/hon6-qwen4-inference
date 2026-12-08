@@ -49,7 +49,7 @@ __global__ void __launch_bounds__(256) k_persist(const PArgs a) {
         const POp & o = a.op[k];
         switch (o.op) {
             case PO_HC_DOWN: {   // p: res w_norm Wt lo4 rms_out；ia=nlo；la=rbytes；f=eps；nb = nx*HC
-                const int nx = (o.ia + 7) / 8;
+                const int nx = (o.ia + 8 * HC_RPW - 1) / (8 * HC_RPW);
                 for (int vb = blockIdx.x; vb < o.nb; vb += gridDim.x) {
                     k5_hc_down_body<T>(PF_(0), PF_(1), PU8_(2), o.la, o.ia, (float *) o.p[3], (float *) o.p[4], o.f, vb % nx, vb / nx);
                     __syncthreads();
@@ -72,7 +72,7 @@ __global__ void __launch_bounds__(256) k_persist(const PArgs a) {
                 if (blockIdx.x == 0) k3_route_body<T>(PF_(0), (MoeRoute *) o.p[1], PF_(2), PF_(3), PF_(4), (_Float16 *) o.p[5], o.ia, 0);
                 break;
             case PO_GU:          // p: rt Wg Wu x16 gu；la=rbytes；ia=ff
-                k6_moe_gu_body<T>((const MoeRoute *) o.p[0], PU8_(1), PU8_(2), o.la, o.ia, (const _Float16 *) o.p[3], (float *) o.p[4], blockIdx.x, gridDim.x);
+                k6_moe_gu_body<T, false>((const MoeRoute *) o.p[0], PU8_(1), PU8_(2), o.la, o.ia, (const _Float16 *) o.p[3], (float *) o.p[4], blockIdx.x, gridDim.x);
                 break;
             case PO_ACT:         // p: rt gu h16；ia=ff
                 k6_moe_act_body<T>((const MoeRoute *) o.p[0], PF_(1), o.ia, (_Float16 *) o.p[2], blockIdx.x, gridDim.x);

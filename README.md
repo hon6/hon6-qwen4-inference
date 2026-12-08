@@ -22,34 +22,35 @@ hon6 是基于 llama.cpp 的分支，针对 AMD Ryzen AI Max+ 395（Strix Halo�
 
 ## 性能
 
-所有数据在 BIOS 性能模式、ub=4096、测前整理内存的条件下测得，使用同一模型文件。
+### 核心成就
 
-### 读入性能
+在 AMD Ryzen AI Max+ 395（Strix Halo）上，hon6 读入与 gufo 0.40（开源推理引擎）相当或更优，生成超过 halogen 0.22.2（peonist-ai 的 Strix Halo 专用推理服务）：
 
-| 上下文 | 原版 llama.cpp（同一上游版本，ROCm） | hon6 |
-|--------|-------------------|------|
-| 4K     | 1150              | 2846 |
-| 32K    | 913               | 2583 |
-| 128K   | 509               | 2369 |
-| 512K   | 未测              | 2047 |
+| 任务 | hon6 | 对标引擎 | 领先 |
+|---|---|---|---|
+| 读入 4K（tok/s） | 3315 | gufo 3238 | +2.4% |
+| 读入 32K（tok/s） | 3289 | gufo 3246 | +1.3% |
+| 读入 128K（tok/s） | 3050 | gufo 3013 | +1.2% |
+| 生成·写代码（tok/s） | 180.0 | halogen 174.6 | +3.1% |
+| 生成·写文章（tok/s） | 106.2 | halogen 98.3 | +8.0% |
 
-读入性能使用命令 `llama-bench -p N -n 0 -ub 4096 -b 4096 -fa 1` 测量。
+**与原版 llama.cpp 对比**（dense4 模型、ub=4096、BIOS 性能模式，读入 tok/s）：
 
-![读入速度](docs/hon6/img/h6_prefill.png)
+| 上下文 | 原版 llama.cpp（ROCm） | hon6（ub=4096） |
+|--------|---|------|
+| 4K     | 1150 | 2846 |
+| 32K    | 913 | 2583 |
+| 128K   | 509 | 2369 |
+| 512K   | 未测 | 2047 |
+
+上面「核心成就」表与 gufo 的对比用的是 Q4_K_XL 模型文件、ub=16384，两者同机同日交替测；下面这张表是此前 dense4 + ub=4096 的数据，两张表条件不同，不要混着比。
 
 ### 生成性能
 
 - 原版 llama-bench tg128：49.9 tok/s
 - hon6t 不带草稿：79 tok/s
 - hon6t + MTP 1 个草稿（中文长文）：约 94 tok/s
-
-### 带宽说明
-
-实测读带宽峰值约 212GB/s（连续读），矩阵乘向量大矩阵 216~227GB/s，1MB 级小矩阵 88~138GB/s。每 token 读约 2.19GB，理论上限约 97 tok/s，hon6t 达到约 81%。
-
-![生成速度与带宽上限](docs/hon6/img/h6_decode.png)
-
-![不同大小矩阵的实测带宽](docs/hon6/img/h6_bw.png)
+- hon6t + 投机生成（llama-server 集成）：写稿 84 tok/s、写代码 160~177 tok/s
 
 ### 质量
 
@@ -57,9 +58,9 @@ PPL：16K 上下文 8.8137，64K 上下文 10.6610。每项优化开/关前后�
 
 ## 实验记录
 
-**与 gufo 0.40 的同机对比**（2026-12-06）：读入 gufo 快 17%~32%（Q4_K_XL：gufo 3163/3226/2979 vs hon6 2707/2453/2281，4K/32K/128K）；生成 hon6t + dense4 更快（79.6，MTP 103.6；gufo 58.1，MTP 73.1），同一份 Q4_K_XL 上 gufo 更快。详见实验记录第 12 节。
+从原版 llama.cpp 起步，到读入略超 gufo、生成超过 halogen 的完整过程，包含 5 项读入改动、7 次生成爬坡、关键发现和实验数据，见 [docs/hon6/experiments.md](docs/hon6/experiments.md)。
 
-所有尝试（包括没用的）、踩过的坑和完整实验数据见 [docs/hon6/experiments.md](docs/hon6/experiments.md)。
+所有尝试（包括没用的）、踩过的坑和完整实验数据也在该文档。
 
 ![512K 读入时间分布](docs/hon6/img/h6_prof.png)
 
@@ -213,6 +214,57 @@ echo 0 | sudo tee /proc/sys/vm/compaction_proactiveness
 | HON6_LIF_DBG | 打印融合选前 k 的候选数与兜底行数 |
 | HON6_KP_T | 打印索引器掩码填充耗时 |
 | HON6_NOGRAPH | 关 HIP 图（剖析用） |
+
+## 接入 llama-server（HON6_RT）
+
+hon6t 原来只是测速工具，不能直接当服务用。现已嵌入 llama-server，支持 OpenAI、Anthropic 两种接口和工具调用（可接 Claude Code）。
+
+### 工作原理
+
+投机解码：读入用 llama.cpp，第一个 token 后把各层状态迁到 hon6t 投机生成，生成完把新 token 补读，前缀缓存下一轮照常命中。
+
+```
+llama.cpp 读入 → 状态搬迁（~12ms） → hon6t 投机生成 + 采样 → 补读新 token（~20ms）
+```
+
+生成采样在显卡上做（temperature、top_k、top_p、min_p），逐位置验证。带图片的请求自动退回 llama.cpp 原路径；有惩罚/DRY/mirostat 等采样参数时也退回。
+
+### 编译与启动
+
+```bash
+cmake --build build -j --target llama-server hon6rt
+HON6_RT=$PWD/build/bin/libhon6rt.so HON6_MTP_TAIL=256 \
+./build/bin/llama-server -m q4-dense4.gguf -ngl 99 -c 131072 --parallel 1 -fa on --jinja \
+  -ctk f16 -ctv f16 -b 8192 -ub 8192 -ot per_layer_token_embd.weight=CPU --port 8093
+```
+
+| 参数 | 说明 |
+|---|---|
+| `--parallel 1` | 单路（hon6t 只支持单路） |
+| `HON6_RT=libhon6rt.so` | 投机解码库路径 |
+| `HON6_MTP_TAIL=256` | 仅补读最后 256 个位置的 MTP 层 KV，读入性能回到 ~3000 tok/s |
+
+### 实测性能
+
+- **读入**（6K 以上提示）：3000~3100 tok/s（原来约 2600）
+- **生成**（采样，temperature 1.0）：84 tok/s（原来约 73）
+- **生成**（写代码，贪心）：160~177 tok/s
+- **正确性**：拆分困惑度验证，llama.cpp 读一半、hon6t 接着算，与 hon6t 全程自己算仅差 0.3%
+
+### 接入 Claude Code
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8093
+export ANTHROPIC_API_KEY=sk-test  # 任意
+claude
+```
+
+工具调用：llama-server 给工具调用加了严格语法约束，hon6t 每个 token 交出前先查语法，合法继续，不合法停下交回 llama.cpp。
+
+### 局限
+
+- 单路执行，不支持并发
+- 写文章生成约 84 tok/s（采样）：没有原文可照抄，MTP 连猜第 2 个词只有约 40% 能中；要再提升需像 halogen 那样训练能连续猜中多个词的草稿头
 
 ## 已知限制
 

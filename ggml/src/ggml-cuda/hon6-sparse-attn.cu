@@ -1,5 +1,6 @@
 // hon6 稀疏注意力：每个 token 只在索引器选中的格子（选中的池 × kpool + 尾部格子）上做注意力。
 #include "lightning-indexer.cuh"
+#include "hon6-moe40.h"
 // 替代原来的「n_kv × n_tokens 掩码 + 整段 Flash Attention」，计算量和读量与上下文长度基本无关。
 //
 // 分工：一个块 = (token, kv 头, 分段)；块内 G 个波（每波 32 线程）各负责一个 q 头（GQA 同组共用一份 K/V）。
@@ -337,17 +338,18 @@ static __global__ void hon6_sa_selbits(const int32_t * __restrict__ top_k, const
 }
 
 // 每个 token 块的并集表：list[tile][i] = 池号 << 8 | token 掩码；cnt[tile] = 条数
+template <int TT = HON6_TT>
 static __global__ void __launch_bounds__(256) hon6_sa_union(const uint32_t * __restrict__ bits, int32_t * __restrict__ list,
         int32_t * __restrict__ cnt, int n_tok, int W, int lmax) {
-    const int tile = blockIdx.x, t0 = tile * HON6_TT, tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int tile = blockIdx.x, t0 = tile * TT, tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     __shared__ int s_wsum[8], s_base;
     if (tid == 0) s_base = 0;
     int32_t * out = list + (int64_t) tile * lmax;
     for (int w0 = 0; w0 < W; w0 += 256) {
         const int w = w0 + tid;
-        uint32_t b[HON6_TT], U = 0;
+        uint32_t b[TT], U = 0;
 #pragma unroll
-        for (int i = 0; i < HON6_TT; ++i) {
+        for (int i = 0; i < TT; ++i) {
             b[i] = (w < W && t0 + i < n_tok) ? bits[(int64_t) (t0 + i) * W + w] : 0u;
             U |= b[i];
         }
@@ -365,7 +367,7 @@ static __global__ void __launch_bounds__(256) hon6_sa_union(const uint32_t * __r
             const int bit = __ffs(U) - 1; U &= U - 1;
             int m = 0;
 #pragma unroll
-            for (int i = 0; i < HON6_TT; ++i) m |= ((b[i] >> bit) & 1) << i;
+            for (int i = 0; i < TT; ++i) m |= ((b[i] >> bit) & 1) << i;
             out[off++] = ((w * 32 + bit) << 8) | m;
         }
         __syncthreads();
@@ -933,6 +935,183 @@ hon6_sparse_attn_tt3(
 #endif
 }
 
+// ---------- v6：4 token 一块（参考 gufo：并集只合 4 个 token，读的键少约 4 成）----------
+// 32 行 = 4 token × 8 头，2 个行组；每轮 64 个键。8 个波 = 2 行组 × 4 个四分之一：
+// QK 时波 (rg, dq) 算行组 rg 对第 dq 个 16 键的打分；PV 时负责第 dq 个 64 维输出
+#ifndef HON6_T4_MINB
+#define HON6_T4_MINB 2
+#endif
+template <int D>
+static __global__ void __launch_bounds__(256, HON6_T4_MINB)
+hon6_sparse_attn_t4(
+        const float * __restrict__ q, const half * __restrict__ k, const half * __restrict__ v,
+        const int32_t * __restrict__ ulist, const int32_t * __restrict__ ucnt, const int lmax,
+        const int32_t * __restrict__ blocks, const int32_t * __restrict__ extra,
+        float * __restrict__ dst,
+        const int n_tok, const int n_head, const int n_head_kv, const int n_kv, const int tok_per_stream,
+        const int kpool, const int n_extra,
+        const int64_t sq1, const int64_t sq2,
+        const int64_t sk1, const int64_t sk2, const int64_t sk3,
+        const int64_t sv1, const int64_t sv2, const int64_t sv3,
+        const int64_t sbl1, const int64_t sex1,
+        const float scale) {
+#ifdef HON6_SA_WMMA
+    constexpr int TT = 4, TL = 64, KP = D + 8, VP = TL + 8, ROWS = TT * 8, DQ = D / 4;
+    __shared__ _Float16 sQ[ROWS * KP];
+    __shared__ _Float16 sKV[(TL * KP > D * VP) ? TL * KP : D * VP];
+    __shared__ _Float16 sP[2][16 * VP];
+    __shared__ int sCell[2][TL], sMask[2][TL];
+    __shared__ float sMx[2][4][16];
+
+    const int tile = blockIdx.x / n_head_kv, g = blockIdx.x % n_head_kv, t0 = tile * TT;
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, l16 = lane & 15, hi = lane >> 4;
+    const int rg = wave & 1, dq = wave >> 1;
+    const int s = t0 / tok_per_stream;
+    const half * kb = k + g * sk1 + s * sk3;
+    const half * vb = v + g * sv1 + s * sv3;
+
+    for (int i = tid; i < ROWS * D; i += 256) {
+        const int R = i / D, d = i % D, t = t0 + R / 8;
+        sQ[R * KP + d] = t < n_tok ? (_Float16) (q[d + (g * 8 + R % 8) * sq1 + t * sq2] * scale) : (_Float16) 0.f;
+    }
+    const int n_u = ucnt[tile];
+    const int32_t * ul = ulist + (int64_t) tile * lmax;
+    const int n_pick = n_u * kpool, n_slot = n_pick + TT * n_extra;
+    auto cells = [&](int c0, int b) {
+        if (tid < TL) {
+            const int j = c0 + tid;
+            int c = -1, mk = 0;
+            if (j < n_pick) {
+                const int e = ul[j / kpool];
+                c = blocks[(j % kpool) + (int64_t) (e >> 8) * sbl1];
+                mk = e & 255;
+            } else if (j < n_slot) {
+                const int jj = j - n_pick, tl = jj / n_extra;
+                if (t0 + tl < n_tok) { c = extra[jj % n_extra + (int64_t) (t0 + tl) * sex1]; mk = 1 << tl; }
+            }
+            if (c < 0 || c >= n_kv) { c = -1; mk = 0; }
+            sCell[b][tid] = c; sMask[b][tid] = mk;
+        }
+    };
+    // 每线程管 K、V 各 8 个 uint4：格子 r = tid / 4，8 维块 ch = (tid & 3) + 4 * i
+    uint4 rk[8], rv[8];
+    auto fetch = [&](int b) {
+        const int r = tid >> 2, c = sCell[b][r];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int ch = (tid & 3) + 4 * i;
+            rk[i] = c >= 0 ? *(const uint4 *) (kb + (int64_t) c * sk2 + ch * 8) : make_uint4(0, 0, 0, 0);
+            rv[i] = c >= 0 ? *(const uint4 *) (vb + (int64_t) c * sv2 + ch * 8) : make_uint4(0, 0, 0, 0);
+        }
+    };
+    cells(0, 0);
+    HON6_SA_LBAR();
+    fetch(0);
+
+    hon6_v8f acc[DQ / 16];
+#pragma unroll
+    for (int i = 0; i < DQ / 16; ++i) acc[i] = hon6_v8f{0, 0, 0, 0, 0, 0, 0, 0};
+    float m[8], l[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { m[j] = -INFINITY; l[j] = 0.f; }
+
+    int b = 0;
+    for (int c0 = 0; c0 < n_slot; c0 += TL, b ^= 1) {
+        {
+            const int r = tid >> 2;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) *(uint4 *) (sKV + r * KP + ((tid & 3) + 4 * i) * 8) = rk[i];
+        }
+        HON6_SA_LBAR();
+        // 本行组在这 64 个键里有没有要算的（4 个四分之一波结论相同）
+        const int mA = sMask[b][lane], mB = sMask[b][lane + 32];
+        const bool act = __ballot((((mA | mB) >> (2 * rg)) & 3) != 0) != 0;
+        hon6_v8f s0 = hon6_v8f{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int ks = 0; ks < D / 16; ++ks) if (act) {
+            const hon6_v16h a  = *(const hon6_v16h *) (sQ + (rg * 16 + l16) * KP + ks * 16);
+            const hon6_v16h b0 = *(const hon6_v16h *) (sKV + (dq * 16 + l16) * KP + ks * 16);
+            s0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b0, s0);
+        }
+        const int mk0 = sMask[b][dq * 16 + l16];
+        float xs[8];
+        if (act) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int bit = 1 << (2 * rg + (j >> 2));
+                xs[j] = (mk0 & bit) ? s0[j] : -INFINITY;
+                float mx = xs[j];
+#pragma unroll
+                for (int o = 1; o < 16; o <<= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 32));
+                if (l16 == 0) sMx[rg][dq][2 * j + hi] = mx;
+            }
+        }
+        HON6_SA_LBAR();
+        // Vᵀ 写 LDS；准备下一轮格子
+        {
+            const int r = tid >> 2;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int ch = (tid & 3) + 4 * i;
+                const _Float16 * hv = (const _Float16 *) &rv[i];
+#pragma unroll
+                for (int e = 0; e < 8; ++e) sKV[(ch * 8 + e) * VP + r] = hv[e];
+            }
+        }
+        if (c0 + TL < n_slot) cells(c0 + TL, b ^ 1);
+        _Float16 * P = sP[rg];
+        if (act)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float mx = fmaxf(fmaxf(sMx[rg][0][2 * j + hi], sMx[rg][1][2 * j + hi]), fmaxf(sMx[rg][2][2 * j + hi], sMx[rg][3][2 * j + hi]));
+            const float mn = fmaxf(m[j], mx);
+            const float p0 = xs[j] == -INFINITY ? 0.f : __expf(xs[j] - mn);
+            const float corr = m[j] == -INFINITY ? 0.f : __expf(m[j] - mn);
+            float ps = p0;
+#pragma unroll
+            for (int o = 1; o < 16; o <<= 1) ps += __shfl_xor(ps, o, 32);
+            l[j] = l[j] * corr + ps;
+            m[j] = mn;
+#pragma unroll
+            for (int dt = 0; dt < DQ / 16; ++dt) acc[dt][j] *= corr;
+            P[(2 * j + hi) * VP + dq * 16 + l16] = (_Float16) p0;
+        }
+        HON6_SA_LBAR();
+        if (c0 + TL < n_slot) fetch(b ^ 1);
+        if (act) {
+            hon6_v16h pa[4];
+#pragma unroll
+            for (int kk = 0; kk < 4; ++kk) pa[kk] = *(const hon6_v16h *) (P + l16 * VP + kk * 16);
+#pragma unroll
+            for (int dt = 0; dt < DQ / 16; ++dt) {
+                const int d0 = dq * DQ + dt * 16;
+#pragma unroll
+                for (int kk = 0; kk < 4; ++kk) {
+                    const hon6_v16h b0 = *(const hon6_v16h *) (sKV + (d0 + l16) * VP + kk * 16);
+                    acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa[kk], b0, acc[dt]);
+                }
+            }
+        }
+        HON6_SA_LBAR();
+    }
+    // 四个四分之一的 l 相加（同一行组的 m 序列相同）
+    HON6_SA_LBAR();
+#pragma unroll
+    for (int j = 0; j < 8; ++j) if (l16 == 0) sMx[rg][dq][2 * j + hi] = l[j];
+    HON6_SA_LBAR();
+#pragma unroll
+    for (int j = 0; j < 8; ++j) l[j] = sMx[rg][0][2 * j + hi] + sMx[rg][1][2 * j + hi] + sMx[rg][2][2 * j + hi] + sMx[rg][3][2 * j + hi];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int r = 2 * j + hi, t = t0 + 2 * rg + (r >> 3), h = g * 8 + (r & 7);
+        if (t >= n_tok) continue;
+        const float il = l[j] > 0.f ? 1.f / l[j] : 0.f;
+#pragma unroll
+        for (int dt = 0; dt < DQ / 16; ++dt) dst[((int64_t) t * n_head + h) * D + dq * DQ + dt * 16 + l16] = acc[dt][j] * il;
+    }
+#endif
+}
+
 // ---------- v4：16 token 一块（并集访存比 8 token 省约 32%）----------
 // 条目 64 位：(池号 << 16) | 16 位 token 掩码
 static __global__ void __launch_bounds__(256) hon6_sa_union16(const uint32_t * __restrict__ bits, long long * __restrict__ list,
@@ -1311,7 +1490,65 @@ void ggml_cuda_hon6_sparse_attn(ggml_backend_cuda_context & ctx, ggml_tensor * d
 
     const size_t fs = sizeof(float), hs = sizeof(half), is = sizeof(int32_t);
     static const bool use_tt = !getenv("HON6_SA_TT") || atoi(getenv("HON6_SA_TT")) != 0;
-    static const int tt_ver0 = getenv("HON6_SA_TT") ? atoi(getenv("HON6_SA_TT")) : 5;   // 12-05：128K +2%、4K +1%
+    static const int tt_ver0 = getenv("HON6_SA_TT") ? atoi(getenv("HON6_SA_TT")) : 6;   // 12-06 v6（4 token 一块，参考 gufo）：32K +1.5%、128K +3%
+    // gufo v0.40 的稀疏窗口 WMMA 注意力（HON6_SA40）：要求位置张量、单路、16×256 头 / 2 KV 头、q/k/v 行连续、格子号 = 位置
+    static const bool sa40 = !getenv("HON6_SA40") || atoi(getenv("HON6_SA40")) != 0;   // 12-07 默认开：32K +6%、128K +6%
+    if (sa40 && dst->src[7] && n_stream == 1 && n_head == 16 && n_head_kv == 2 && n_tok >= 4 &&
+            q->nb[1] == D * fs && q->nb[2] == (size_t) n_head * D * fs &&
+            k->nb[1] == D * hs && k->nb[2] == (size_t) n_head_kv * D * hs && v->nb[1] == D * hs && v->nb[2] == (size_t) n_head_kv * D * hs) {
+        const int Wm = (n_kv + 3) / 4 / 32 + 2;   // 覆盖到最后一个 token 的未满块
+        ggml_cuda_pool_alloc<uint32_t> bits(ctx.pool(), (size_t) n_tok * Wm);
+        CUDA_CHECK(cudaMemsetAsync(bits.get(), 0, (size_t) n_tok * Wm * sizeof(uint32_t), stream));
+        hon6_sa_selbits<<<n_tok, 256, 0, stream>>>((const int32_t *) top_k->data, hon6_lif_ok(score) ? nullptr : (const float *) score->data, bits.get(),
+            n_top, n_pool, Wm, top_k->nb[1] / is, score->nb[1] / fs);
+        const bool ok = hon6_sa40_run((const float *) q->data, (const half *) k->data, (const half *) v->data, bits.get(), (uint32_t) Wm,
+            (float *) dst->data, (uint32_t) n_tok, (const int32_t *) dst->src[7]->data, stream);
+        GGML_ASSERT(ok && "hon6_sa40 失败");
+        return;
+    }
+    if (tt_ver0 == 6 && use_tt && n_split == 1 && (n_tok / n_stream) % 4 == 0 && D == 256 && n_head == n_head_kv * 8) {
+        const int W = (n_pool + 31) / 32, n_tile = n_tok / 4, lmax = std::min(n_pool, 4 * n_top);
+        ggml_cuda_pool_alloc<uint32_t> bits(ctx.pool(), (size_t) n_tok * W);
+        ggml_cuda_pool_alloc<int32_t>  ul(ctx.pool(), (size_t) n_tile * lmax);
+        ggml_cuda_pool_alloc<int32_t>  uc(ctx.pool(), n_tile);
+        CUDA_CHECK(cudaMemsetAsync(bits.get(), 0, (size_t) n_tok * W * sizeof(uint32_t), stream));
+        hon6_sa_selbits<<<n_tok, 256, 0, stream>>>((const int32_t *) top_k->data, hon6_lif_ok(score) ? nullptr : (const float *) score->data, bits.get(),
+            n_top, n_pool, W, top_k->nb[1] / is, score->nb[1] / fs);
+        hon6_sa_union<4><<<n_tile, 256, 0, stream>>>(bits.get(), ul.get(), uc.get(), n_tok, W, lmax);
+        hon6_sparse_attn_t4<D><<<n_tile * n_head_kv, 256, 0, stream>>>(
+            (const float *) q->data, (const half *) k->data, (const half *) v->data,
+            ul.get(), uc.get(), lmax, (const int32_t *) blocks->data, (const int32_t *) extra->data,
+            (float *) dst->data, n_tok, n_head, n_head_kv, n_kv, n_tok / n_stream, kpool, n_extra,
+            q->nb[1] / fs, q->nb[2] / fs,
+            k->nb[1] / hs, k->nb[2] / hs, k->nb[3] / hs,
+            v->nb[1] / hs, v->nb[2] / hs, v->nb[3] / hs,
+            blocks->nb[1] / is, extra->nb[1] / is, scale);
+        if (getenv("HON6_SA_CMP")) {
+            // 调试：同一批数据用 8 token 版（tt3）再算一遍，比较输出
+            const int nt8 = n_tok / 8, lm8 = std::min(n_pool, 8 * n_top);
+            ggml_cuda_pool_alloc<int32_t> ul8(ctx.pool(), (size_t) nt8 * lm8), uc8(ctx.pool(), nt8);
+            ggml_cuda_pool_alloc<float> ref(ctx.pool(), (size_t) n_tok * n_head * D);
+            hon6_sa_union<8><<<nt8, 256, 0, stream>>>(bits.get(), ul8.get(), uc8.get(), n_tok, W, lm8);
+            hon6_sparse_attn_tt3<D><<<nt8 * n_head_kv, 256, 0, stream>>>(
+                (const float *) q->data, (const half *) k->data, (const half *) v->data,
+                ul8.get(), uc8.get(), lm8, (const int32_t *) blocks->data, (const int32_t *) extra->data,
+                ref.get(), n_tok, n_head, n_head_kv, n_kv, n_tok / n_stream, kpool, n_extra,
+                q->nb[1] / fs, q->nb[2] / fs,
+                k->nb[1] / hs, k->nb[2] / hs, k->nb[3] / hs,
+                v->nb[1] / hs, v->nb[2] / hs, v->nb[3] / hs,
+                blocks->nb[1] / is, extra->nb[1] / is, scale, false, 0);
+            const size_t N = (size_t) n_tok * n_head * D;
+            std::vector<float> a1(N), a2(N);
+            cudaStreamSynchronize(stream);
+            cudaMemcpy(a1.data(), dst->data, N * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(a2.data(), ref.get(), N * 4, cudaMemcpyDeviceToHost);
+            double md = 0, ma = 0; size_t at = 0, nbad = 0;
+            for (size_t i = 0; i < N; ++i) { const double d = fabs(a1[i] - a2[i]); ma = std::max(ma, (double) fabs(a2[i])); if (d > md) { md = d; at = i; } nbad += d > 1e-2; }
+            fprintf(stderr, "sa_cmp t4 vs tt3：最大差 %.4g（位置 token %zu 头 %zu 维 %zu，值 %.4g vs %.4g），最大幅值 %.3g，差>0.01 的 %zu / %zu\n",
+                md, at / (n_head * D), at / D % n_head, at % D, a1[at], a2[at], ma, nbad, N);
+        }
+        return;
+    }
     if (tt_ver0 == 5 && use_tt && n_split == 1 && (n_tok / n_stream) % 16 == 0) {
         const int W = (n_pool + 31) / 32, n_pair = n_tok / 16, n_tile = n_pair * 2;
         const int lmax16 = std::min(n_pool, 16 * n_top), lmax8 = std::min(n_pool, 8 * n_top);
@@ -1608,10 +1845,16 @@ static __global__ void __launch_bounds__(256) hon6_hc_post_norm_kernel(
         const float * __restrict__ x, const float * __restrict__ res, const float * __restrict__ inj, const float * __restrict__ wn,
         float * __restrict__ out_r, float * __restrict__ out_n, const int E, const int hc,
         const int64_t sx1, const int64_t sr1, const int64_t sr2, const int64_t si0, const int64_t si1, const float eps,
-        int8_t * __restrict__ xq = nullptr, float * __restrict__ xs = nullptr, const bool rbf = false) {
+        int8_t * __restrict__ xq = nullptr, float * __restrict__ xs = nullptr, const bool rbf = false,
+        const float * __restrict__ xp = nullptr, const float * __restrict__ injp = nullptr, const int64_t sxp1 = 0, const bool wr = true,
+        const half * __restrict__ myh = nullptr, const float * __restrict__ mw = nullptr, const float * __restrict__ msh = nullptr,
+        const float * __restrict__ msg = nullptr) {
     const int s = blockIdx.x % hc, t = blockIdx.x / hc, tid = threadIdx.x;
     const float g = 2.f / (1.f + __expf(-inj[s * si0 + t * si1]));
+    // 延迟合并（参考 gufo HcCombine 的 prior）：先加上一次（注意力）的输出，再加本次，运算顺序与两步合并相同
+    const float gp = xp ? 2.f / (1.f + __expf(-injp[s * si0 + t * si1])) : 0.f;
     const float4 * xr = (const float4 *) (x + t * sx1);
+    const float4 * xpr = xp ? (const float4 *) (xp + t * sxp1) : nullptr;
     const float4 * rr = (const float4 *) (res + s * sr1 + t * sr2);
     float4 v[NPT];
     float ss = 0.f;
@@ -1619,7 +1862,31 @@ static __global__ void __launch_bounds__(256) hon6_hc_post_norm_kernel(
     for (int i = 0; i < NPT; ++i) {
         const int c = tid + i * 256;
         if (c * 4 < E) {
-            const float4 a = rr[c], b = xr[c];
+            float4 a = rr[c];
+            float4 b;
+            if (myh) {
+                // MoE 收尾（与 hon6_moe_wsum_h 同式同序）：Σ_e w_e·专家行 + sigmoid(sg)·共享专家
+                b = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const float we = mw[t * 8 + e];
+                    const uint2 raw = *(const uint2 *) (myh + ((int64_t) t * 8 + e) * E + c * 4);
+                    const half2 h0 = *(const half2 *) &raw.x, h1 = *(const half2 *) &raw.y;
+                    b.x += __low2float(h0) * we; b.y += __high2float(h0) * we; b.z += __low2float(h1) * we; b.w += __high2float(h1) * we;
+                }
+                if (msh) {
+                    const float gs = 1.f / (1.f + expf(-msg[t]));
+                    const float4 v = *(const float4 *) (msh + (int64_t) t * E + c * 4);
+                    b.x += v.x * gs; b.y += v.y * gs; b.z += v.z * gs; b.w += v.w * gs;
+                }
+            } else {
+                b = xr[c];
+            }
+            if (xpr) {
+                const float4 bp = xpr[c];
+                a = make_float4(a.x + bp.x * gp, a.y + bp.y * gp, a.z + bp.z * gp, a.w + bp.w * gp);
+                asm volatile("" : "+v"(a.x), "+v"(a.y), "+v"(a.z), "+v"(a.w));   // 保留两步合并的 f32 舍入边界
+            }
             v[i] = make_float4(a.x + b.x * g, a.y + b.y * g, a.z + b.z * g, a.w + b.w * g);
             ss += v[i].x * v[i].x + v[i].y * v[i].y + v[i].z * v[i].z + v[i].w * v[i].w;
         }
@@ -1645,7 +1912,7 @@ static __global__ void __launch_bounds__(256) hon6_hc_post_norm_kernel(
                 auto rb = [](float f) { uint32_t u = __float_as_uint(f); u += 0x7fffu + ((u >> 16) & 1u); return __uint_as_float(u & 0xffff0000u); };
                 v[i] = make_float4(rb(v[i].x), rb(v[i].y), rb(v[i].z), rb(v[i].w));
             }
-            orr[c] = v[i];
+            if (wr) orr[c] = v[i];
             const float4 w = w4[c];
             nv[i] = make_float4(v[i].x * sc * w.x, v[i].y * sc * w.y, v[i].z * sc * w.z, v[i].w * sc * w.w);
             if (out_n) onn[c] = nv[i];
@@ -1678,6 +1945,117 @@ static __global__ void __launch_bounds__(256) hon6_hc_post_norm_kernel(
     }
 }
 
+// MoE 收尾融合版：一块一个 token，MoE 求和只算一次，再依次处理 hc 路（每路代码同 hon6_hc_post_norm_kernel）
+template <int NPT, bool QX = false>
+static __global__ void __launch_bounds__(256) hon6_hc_post_moe_kernel(
+        const float * __restrict__ x, const float * __restrict__ res, const float * __restrict__ inj, const float * __restrict__ wn,
+        float * __restrict__ out_r, float * __restrict__ out_n, const int E, const int hc,
+        const int64_t sx1, const int64_t sr1, const int64_t sr2, const int64_t si0, const int64_t si1, const float eps,
+        int8_t * __restrict__ xq = nullptr, float * __restrict__ xs = nullptr, const bool rbf = false,
+        const float * __restrict__ xp = nullptr, const float * __restrict__ injp = nullptr, const int64_t sxp1 = 0, const bool wr = true,
+        const half * __restrict__ myh = nullptr, const float * __restrict__ mw = nullptr, const float * __restrict__ msh = nullptr,
+        const float * __restrict__ msg = nullptr) {
+    const int t = blockIdx.x, tid = threadIdx.x;
+    float4 bm[NPT];
+#pragma unroll
+    for (int i = 0; i < NPT; ++i) {
+        const int c = tid + i * 256;
+        bm[i] = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (c * 4 < E) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const float we = mw[t * 8 + e];
+                const uint2 raw = *(const uint2 *) (myh + ((int64_t) t * 8 + e) * E + c * 4);
+                const half2 h0 = *(const half2 *) &raw.x, h1 = *(const half2 *) &raw.y;
+                bm[i].x += __low2float(h0) * we; bm[i].y += __high2float(h0) * we; bm[i].z += __low2float(h1) * we; bm[i].w += __high2float(h1) * we;
+            }
+            if (msh) {
+                const float gs = 1.f / (1.f + expf(-msg[t]));
+                const float4 u = *(const float4 *) (msh + (int64_t) t * E + c * 4);
+                bm[i].x += u.x * gs; bm[i].y += u.y * gs; bm[i].z += u.z * gs; bm[i].w += u.w * gs;
+            }
+        }
+    }
+    for (int s = 0; s < hc; ++s) {
+    __syncthreads();
+    const float g = 2.f / (1.f + __expf(-inj[s * si0 + t * si1]));
+    // 延迟合并（参考 gufo HcCombine 的 prior）：先加上一次（注意力）的输出，再加本次，运算顺序与两步合并相同
+    const float gp = xp ? 2.f / (1.f + __expf(-injp[s * si0 + t * si1])) : 0.f;
+    const float4 * xr = (const float4 *) (x + t * sx1);
+    const float4 * xpr = xp ? (const float4 *) (xp + t * sxp1) : nullptr;
+    const float4 * rr = (const float4 *) (res + s * sr1 + t * sr2);
+    float4 v[NPT];
+    float ss = 0.f;
+#pragma unroll
+    for (int i = 0; i < NPT; ++i) {
+        const int c = tid + i * 256;
+        if (c * 4 < E) {
+            float4 a = rr[c];
+            const float4 b = bm[i];
+            if (xpr) {
+                const float4 bp = xpr[c];
+                a = make_float4(a.x + bp.x * gp, a.y + bp.y * gp, a.z + bp.z * gp, a.w + bp.w * gp);
+                asm volatile("" : "+v"(a.x), "+v"(a.y), "+v"(a.z), "+v"(a.w));   // 保留两步合并的 f32 舍入边界
+            }
+            v[i] = make_float4(a.x + b.x * g, a.y + b.y * g, a.z + b.z * g, a.w + b.w * g);
+            ss += v[i].x * v[i].x + v[i].y * v[i].y + v[i].z * v[i].z + v[i].w * v[i].w;
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor(ss, o, 32);
+    __shared__ float sw[8];
+    if ((tid & 31) == 0) sw[tid >> 5] = ss;
+    __syncthreads();
+    ss = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) ss += sw[i];
+    const float sc = rsqrtf(ss / E + eps);
+    const int64_t row = ((int64_t) t * hc + s) * E;
+    float4 * orr = (float4 *) (out_r + row), * onn = (float4 *) (out_n ? out_n + row : nullptr);
+    const float4 * w4 = (const float4 *) (wn + (int64_t) s * E);
+    float4 nv[NPT];
+#pragma unroll
+    for (int i = 0; i < NPT; ++i) {
+        const int c = tid + i * 256;
+        if (c * 4 < E) {
+            if (rbf) {   // 实验：残差舍入到 bf16 精度（就近偶数）
+                auto rb = [](float f) { uint32_t u = __float_as_uint(f); u += 0x7fffu + ((u >> 16) & 1u); return __uint_as_float(u & 0xffff0000u); };
+                v[i] = make_float4(rb(v[i].x), rb(v[i].y), rb(v[i].z), rb(v[i].w));
+            }
+            if (wr) orr[c] = v[i];
+            const float4 w = w4[c];
+            nv[i] = make_float4(v[i].x * sc * w.x, v[i].y * sc * w.y, v[i].z * sc * w.z, v[i].w * sc * w.w);
+            if (out_n) onn[c] = nv[i];
+        }
+    }
+    if constexpr (QX) {
+        // 每 64 个线程（2 个波）管一组 256 个值；E == NPT*1024
+        __shared__ float sm[NPT][8];
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < NPT; ++i) {
+            float m = fmaxf(fmaxf(fabsf(nv[i].x), fabsf(nv[i].y)), fmaxf(fabsf(nv[i].z), fabsf(nv[i].w)));
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor(m, o, 32));
+            if ((tid & 31) == 0) sm[i][tid >> 5] = m;
+        }
+        __syncthreads();
+        const int K = E * hc, KB = K / 32, G = K / 256;
+#pragma unroll
+        for (int i = 0; i < NPT; ++i) {
+            const int wv = tid >> 5, gl = wv >> 1;
+            const float m = fmaxf(sm[i][gl * 2], sm[i][gl * 2 + 1]);
+            const float d = m / 127.f, id = d > 0.f ? 1.f / d : 0.f;
+            const int e = (tid + i * 256) * 4, k = s * E + e;
+            const uint32_t q = (uint32_t) (uint8_t) (int8_t) __float2int_rn(nv[i].x * id) | (uint32_t) (uint8_t) (int8_t) __float2int_rn(nv[i].y * id) << 8 |
+                               (uint32_t) (uint8_t) (int8_t) __float2int_rn(nv[i].z * id) << 16 | (uint32_t) (uint8_t) (int8_t) __float2int_rn(nv[i].w * id) << 24;
+            *(uint32_t *) (xq + hon6_i8_off(t, k, KB)) = q;
+            if ((tid & 63) == 0) xs[(int64_t) t * G + k / 256] = d;
+        }
+    }
+    }
+}
+
 void ggml_cuda_hon6_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * x = dst->src[0], * res = dst->src[1], * inj = dst->src[2], * wn = dst->src[3];
     const int E = res->ne[0], hc = res->ne[1], T = res->ne[2];
@@ -1689,16 +2067,46 @@ void ggml_cuda_hon6_hc_post_norm(ggml_backend_cuda_context & ctx, ggml_tensor * 
     int8_t * xq = nullptr; float * xs = nullptr;
     const bool qx = (E == 1024 || E == 2048 || E == 4096) && hon6_i8_xq_prepare(ctx.stream(), o + half, T, (int64_t) E * hc, &xq, &xs);
     static const bool rbf = getenv("HON6_RES_BF16SIM") && atoi(getenv("HON6_RES_BF16SIM")) != 0;
+    const ggml_tensor * xpt = dst->src[4], * injp = dst->src[5];
+    const bool wr = ggml_get_op_params_i32(dst, 2) == 0;
+    const float * xpd = xpt ? (const float *) xpt->data : nullptr;
+    const float * ipd = injp ? (const float *) injp->data : nullptr;
+    const int64_t sxp1 = xpt ? (xpt->ne[1] == T ? xpt->nb[1] : xpt->nb[2]) / 4 : 0;
+    if (injp) GGML_ASSERT(injp->nb[0] == inj->nb[0] && injp->nb[1] == inj->nb[1]);
+    const hon6_moe_raw_t * mr = x->op == GGML_OP_HON6_MOE_DOWN ? hon6_moe_raw_find(x->data) : nullptr;
+    if (mr) GGML_ASSERT(mr->T == T && mr->H == E);
+    const __half * myh = mr ? (const __half *) mr->yh : nullptr; const float * mw = mr ? mr->w : nullptr, * msh = mr ? mr->sh : nullptr, * msg = mr ? mr->sg : nullptr;
+    if (mr) hon6_moe_raw_clear();
+    if (mr && getenv("HON6_MOEFUSE_DBG2")) {
+        std::vector<float> xv((size_t) T * E), w8((size_t) T * 8), shv((size_t) T * E), sgv(T); std::vector<__half> y((size_t) T * 8 * E);
+        cudaStreamSynchronize(ctx.stream());
+        cudaMemcpy(xv.data(), x->data, xv.size() * 4, cudaMemcpyDeviceToHost); cudaMemcpy(y.data(), mr->yh, y.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(w8.data(), mr->w, w8.size() * 4, cudaMemcpyDeviceToHost);
+        if (mr->sh) { cudaMemcpy(shv.data(), mr->sh, shv.size() * 4, cudaMemcpyDeviceToHost); cudaMemcpy(sgv.data(), mr->sg, T * 4, cudaMemcpyDeviceToHost); }
+        double md = 0; size_t at = 0;
+        for (int t = 0; t < T; t += 97) for (int c = 0; c < E; ++c) {
+            float b = 0; for (int e = 0; e < 8; ++e) b += __half2float(y[((size_t) t * 8 + e) * E + c]) * w8[t * 8 + e];
+            if (mr->sh) b += shv[(size_t) t * E + c] * (1.f / (1.f + expf(-sgv[t])));
+            const double d = fabs(b - xv[(size_t) t * E + c]); if (d > md) { md = d; at = (size_t) t * E + c; }
+        }
+        fprintf(stderr, "moefuse_dbg2 x 行距 sx1=%lld E=%d：重算与加权求和最大差 %.3g（位置 %zu，%g vs %g）\n", (long long) sx1, E, md, at, 0.0, xv[at]);
+    }
     auto go = [&](auto npt) {
         if (qx && E == decltype(npt)::value * 1024) {
             const bool nof32 = ggml_get_op_params_i32(dst, 1) != 0;
+            if (myh) hon6_hc_post_moe_kernel<decltype(npt)::value, true><<<T, 256, 0, ctx.stream()>>>((const float *) x->data, (const float *) res->data,
+                (const float *) inj->data, (const float *) wn->data, o, nof32 ? nullptr : o + half, E, hc, sx1, res->nb[1] / 4, res->nb[2] / 4, inj->nb[0] / 4, inj->nb[1] / 4, eps, xq, xs, rbf, xpd, ipd, sxp1, wr, myh, mw, msh, msg);
+            else
             hon6_hc_post_norm_kernel<decltype(npt)::value, true><<<T * hc, 256, 0, ctx.stream()>>>((const float *) x->data, (const float *) res->data,
-                (const float *) inj->data, (const float *) wn->data, o, nof32 ? nullptr : o + half, E, hc, sx1, res->nb[1] / 4, res->nb[2] / 4, inj->nb[0] / 4, inj->nb[1] / 4, eps, xq, xs, rbf);
+                (const float *) inj->data, (const float *) wn->data, o, nof32 ? nullptr : o + half, E, hc, sx1, res->nb[1] / 4, res->nb[2] / 4, inj->nb[0] / 4, inj->nb[1] / 4, eps, xq, xs, rbf, xpd, ipd, sxp1, wr, myh, mw, msh, msg);
             if (nof32) hon6_i8_xq_set_nof32(o + half);
             return;
         }
+        if (myh) hon6_hc_post_moe_kernel<decltype(npt)::value><<<T, 256, 0, ctx.stream()>>>((const float *) x->data, (const float *) res->data,
+            (const float *) inj->data, (const float *) wn->data, o, o + half, E, hc, sx1, res->nb[1] / 4, res->nb[2] / 4, inj->nb[0] / 4, inj->nb[1] / 4, eps, nullptr, nullptr, rbf, xpd, ipd, sxp1, wr, myh, mw, msh, msg);
+        else
         hon6_hc_post_norm_kernel<decltype(npt)::value><<<T * hc, 256, 0, ctx.stream()>>>((const float *) x->data, (const float *) res->data,
-            (const float *) inj->data, (const float *) wn->data, o, o + half, E, hc, sx1, res->nb[1] / 4, res->nb[2] / 4, inj->nb[0] / 4, inj->nb[1] / 4, eps, nullptr, nullptr, rbf);
+            (const float *) inj->data, (const float *) wn->data, o, o + half, E, hc, sx1, res->nb[1] / 4, res->nb[2] / 4, inj->nb[0] / 4, inj->nb[1] / 4, eps, nullptr, nullptr, rbf, xpd, ipd, sxp1, wr, myh, mw, msh, msg);
     };
     if (E <= 1024) go(std::integral_constant<int, 1>{});
     else if (E <= 2048) go(std::integral_constant<int, 2>{});

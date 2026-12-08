@@ -35,6 +35,18 @@ __global__ void k_embed_q4K(const uint8_t * __restrict__ tab, int64_t row_bytes,
     }
 }
 
+// iq4_nl 一行反量化（词嵌入）：每 32 个一块 = d(f16) + 16B 半字节，低半字节是前 16 个
+__global__ void k_embed_iq4nl(const uint8_t * __restrict__ tab, int64_t row_bytes, const int32_t * __restrict__ tok, int n, float * __restrict__ out, int n_copy) {
+    const int8_t kv[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+    const uint8_t * row = tab + (int64_t) tok[blockIdx.x] * row_bytes;
+    for (int e = threadIdx.x; e < n; e += blockDim.x) {
+        const uint8_t * blk = row + (e / 32) * 18;
+        const int l = e % 32, q = blk[2 + (l & 15)];
+        const float v = h2f(*(const uint16_t *) blk) * kv[l < 16 ? (q & 0xF) : (q >> 4)];
+        for (int c = 0; c < n_copy; ++c) out[((int64_t) blockIdx.x * n_copy + c) * n + e] = v;
+    }
+}
+
 // 分段 RMSNorm：x 分成 nseg 段（每段 n），y = x * rsqrt(mean(x²)+eps) * w[wofs]，w 为空则不乘；
 // w_period：w 的周期（n 表示每段共用，n*nseg 表示逐段不同）。一个块一段。
 __global__ void k_rms_norm(const float * __restrict__ x, const float * __restrict__ w, float * __restrict__ y, int n, int w_period, float eps) {

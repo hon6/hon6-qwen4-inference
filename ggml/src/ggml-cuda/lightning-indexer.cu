@@ -500,8 +500,8 @@ static __device__ __forceinline__ uint32_t hon6_li_ord(float value) {
     return bits ^ ((uint32_t) (-(int32_t) (bits >> 31)) | 0x80000000U);
 }
 
-template <bool KF32, bool SWG = false>   // SWG：网格 x 走 token 块，同时运行的块共用同一段 K（L2 命中）
-static __global__ void __launch_bounds__(256) hon6_li_wmma(
+template <bool KF32, bool SWG = false, int NW = 8, int KCH = HON6_LI_KCH>   // NW：每块波数（每波 4 token，16 波 = 64 token 共读一份池键）；SWG：网格 x 走 token 块，同时运行的块共用同一段 K（L2 命中）
+static __global__ void __launch_bounds__(32 * NW) hon6_li_wmma(
         const float * Q, const char * K, const float * W, const half * M, float * dst,
         int64_t n_batch, int64_t n_kv,
         size_t nb1, size_t nb3, size_t nbq1, size_t nbq2, size_t nbq3,
@@ -511,13 +511,14 @@ static __global__ void __launch_bounds__(256) hon6_li_wmma(
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, l16 = lane & 15, hi = lane >> 4;
     const int s = blockIdx.z;
     const int bx = SWG ? blockIdx.y : blockIdx.x, by = SWG ? blockIdx.x : blockIdx.y;
-    const int t0 = by * 32 + wave * 4;
+    constexpr int TB = 4 * NW, NT = 32 * NW;
+    const int t0 = by * TB + wave * 4;
     if (fa.mode == 3) {
         // 兜底：只算含被标记行的 token 块，写完整打分
         __shared__ int sAny;
         if (threadIdx.x == 0) sAny = 0;
         __syncthreads();
-        if (threadIdx.x < 32 && by * 32 + (int) threadIdx.x < n_batch && fa.flag[by * 32 + threadIdx.x]) sAny = 1;
+        if ((int) threadIdx.x < TB && by * TB + (int) threadIdx.x < n_batch && fa.flag[by * TB + threadIdx.x]) sAny = 1;
         __syncthreads();
         if (!sAny) return;
     }
@@ -544,21 +545,33 @@ static __global__ void __launch_bounds__(256) hon6_li_wmma(
         w[u][0] = wr[hi]; w[u][1] = wr[2 + hi];
     }
     const char * kb = K + s * nbk3;
-    const int kv_end0 = min((int64_t) (bx + 1) * HON6_LI_KCH, n_kv);
+    const int kv_end0 = min((int64_t) (bx + 1) * KCH, n_kv);
     constexpr int KP = 128 + 8;
     __shared__ _Float16 sK[64 * KP];
-    __shared__ float sO[32 * 68];
+    __shared__ float sO[TB * 68];
     // 抽样模式（fa.mode 1）：块 bx 算第 bx*4.. 个抽样段，段 j 为列 [j*SB, j*SB+64)，写进 samp[t][j*64+c]
-    const int nit = fa.mode == 1 ? 4 : HON6_LI_KCH / 64;
+    const int nit = fa.mode == 1 ? 4 : KCH / 64;
+    // 区间掩码：本线程两个输出行的 [lo, hi) 与循环无关，先读好
+    int rlo[2] = {0, 0}, rhi[2] = {0, 0};
+    if (SWG && RG) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int t = by * TB + ((threadIdx.x + NT * i) >> 4);
+            if (t < n_batch) {
+                const int32_t * rr = (const int32_t *) ((const char *) RG + (int64_t) t * nbm1 + (s % nem3) * nbm3);
+                rlo[i] = rr[0]; rhi[i] = rr[1];
+            }
+        }
+    }
     for (int it = 0; it < nit; ++it) {
-        const int k0 = fa.mode == 1 ? (bx * 4 + it) * fa.SB : bx * HON6_LI_KCH + it * 64;
+        const int k0 = fa.mode == 1 ? (bx * 4 + it) * fa.SB : bx * KCH + it * 64;
         const int kv_end = fa.mode == 1 ? (int) min((int64_t) k0 + 64, n_kv) : kv_end0;
         if (k0 >= kv_end) break;
         __syncthreads();
         // 64 键 × 128 维 → f16 进 LDS：每线程 4 次 × 8 维
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int idx = threadIdx.x + 256 * i, r = idx >> 4, c8 = (idx & 15) * 8;
+        for (int i = 0; i < 1024 / NT; ++i) {
+            const int idx = threadIdx.x + NT * i, r = idx >> 4, c8 = (idx & 15) * 8;
             const int key = (xm & 4) ? r : min(k0 + r, (int) n_kv - 1);   // 消融 4：只读同一段 K
             const char * kr = kb + (int64_t) key * nbk2;
             _Float16 h[8];
@@ -576,6 +589,7 @@ static __global__ void __launch_bounds__(256) hon6_li_wmma(
 #pragma unroll
         for (int ct = 0; ct < 4; ++ct) {
             c[ct] = hon6_li_v8f{0, 0, 0, 0, 0, 0, 0, 0};
+            if (xm & 32) continue;   // 消融 32：不算 WMMA
 #pragma unroll
             for (int ks = 0; ks < 8; ++ks) {
                 const hon6_li_v16h b = *(const hon6_li_v16h *) (sK + (ct * 16 + l16) * KP + ks * 16);
@@ -595,12 +609,11 @@ static __global__ void __launch_bounds__(256) hon6_li_wmma(
             __syncthreads();
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
-                const int idx = threadIdx.x + 256 * i, tl = idx >> 4, k4 = (idx & 15) * 4;
-                const int t = by * 32 + tl, key = k0 + k4;
+                const int idx = threadIdx.x + NT * i, tl = idx >> 4, k4 = (idx & 15) * 4;
+                const int t = by * TB + tl, key = k0 + k4;
                 if (t < n_batch && RG && (fa.mode == 1 || key < kv_end)) {
                     // 区间掩码：[lo, hi) 内加 0，其余 -inf
-                    const int32_t * rr = (const int32_t *) ((const char *) RG + (int64_t) t * nbm1 + (s % nem3) * nbm3);
-                    const int lo = rr[0], hi = rr[1];
+                    const int lo = rlo[i], hi = rhi[i];
                     const float * so = sO + tl * 68 + k4;
                     float o[4];
 #pragma unroll
@@ -618,7 +631,7 @@ static __global__ void __launch_bounds__(256) hon6_li_wmma(
                             const int n = atomicAdd(fa.cnt + t, 1);
                             if (n < fa.cap) { fa.ck[(int64_t) t * fa.cap + n] = u; fa.cc[(int64_t) t * fa.cap + n] = key + e; }
                         }
-                    } else {
+                    } else if (!(xm & 16)) {   // 消融 16：不写出
                         float * dr = (float *) ((char *) dst + (int64_t) t * nb1 + s * nb3) + key;
                         if (key + 4 <= kv_end && ((((uintptr_t) dr) & 15) == 0)) *(float4 *) dr = make_float4(o[0], o[1], o[2], o[3]);
                         else for (int e = 0; e < 4 && key + e < kv_end; ++e) dr[e] = o[e];
@@ -672,6 +685,15 @@ static __global__ void __launch_bounds__(256) hon6_li_wmma(
             nem3                                                                            \
         );                                                                                  \
     } else
+
+static __global__ void hon6_li_k_to_h(const float * __restrict__ k, half * __restrict__ o, int n_kv, int64_t sk) {
+    const int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x;   // 每线程 4 个
+    if (i * 4 >= (int64_t) n_kv * 128) return;
+    const int64_t key = (i * 4) / 128, d = (i * 4) % 128;
+    const float4 v = *(const float4 *) (k + key * sk + d);
+    half2 * op = (half2 *) (o + key * 128 + d);
+    op[0] = __floats2half2_rn(v.x, v.y); op[1] = __floats2half2_rn(v.z, v.w);
+}
 
 static __global__ void hon6_li_rng_expand(const int32_t * __restrict__ rg, half * __restrict__ m, const int n_kv) {
     const int key = blockIdx.x * 256 + threadIdx.x, row = blockIdx.y;
@@ -861,6 +883,25 @@ static void hon6_li_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst, con
                (!getenv("HON6_LIW") || atoi(getenv("HON6_LIW")) != 0)) {
         static const bool swg = !getenv("HON6_LI_SW") || atoi(getenv("HON6_LI_SW")) != 0;
         dim3 grid((n_kv + HON6_LI_KCH - 1) / HON6_LI_KCH, (n_batch + 31) / 32, n_stream);
+        // 长上下文：池键先转一份 f16（读量减半，每个 token 块都要扫全部池键），走 f16 网格交换版（HON6_LI_H16=0 关）
+        static const bool kh16 = !getenv("HON6_LI_H16") || atoi(getenv("HON6_LI_H16")) != 0;
+        if (!fa && swg && kh16 && k->type == GGML_TYPE_F32 && n_kv >= 8192 && n_stream == 1) {
+            ggml_cuda_pool_alloc<half> k16(ctx.pool(), (size_t) n_kv * 128);
+            hon6_li_k_to_h<<<(n_kv * 128 / 4 + 255) / 256, 256, 0, ctx.stream()>>>((const float *) k_d, k16.get(), n_kv, (int64_t) (nbk2 / 4));
+            static const int li_nw = getenv("HON6_LI_NW") ? atoi(getenv("HON6_LI_NW")) : 8;
+            static const int li_xm = getenv("HON6_LI_XM") ? atoi(getenv("HON6_LI_XM")) : 0;
+            static const int li_kch = getenv("HON6_LI_KCH") ? atoi(getenv("HON6_LI_KCH")) : 1024;   // 每块 1024 键：Q 重读次数降到 1/4，128K 索引器 -31%
+            const dim3 g2((n_batch + 4 * li_nw - 1) / (4 * li_nw), (n_kv + li_kch - 1) / li_kch, grid.z);
+#define HON6_LI_K16(KC) hon6_li_wmma<false, true, 8, KC><<<g2, 256, 0, ctx.stream()>>>(q_d, (const char *) k16.get(), w_d, m_d, dst_d, n_batch, n_kv, \
+                nb1, nb3, nbq1, nbq2, nbq3, (size_t) 128 * sizeof(half), 0, nbw1, nbw3, nbm1, nbm3, nem3, li_xm, rg_d)
+            if (li_kch == 512) HON6_LI_K16(512);
+            else if (li_kch == 1024) HON6_LI_K16(1024);
+            else if (li_kch == 2048) HON6_LI_K16(2048);
+            else if (li_nw == 16) hon6_li_wmma<false, true, 16><<<g2, 512, 0, ctx.stream()>>>(q_d, (const char *) k16.get(), w_d, m_d, dst_d, n_batch, n_kv,
+                nb1, nb3, nbq1, nbq2, nbq3, (size_t) 128 * sizeof(half), 0, nbw1, nbw3, nbm1, nbm3, nem3, li_xm, rg_d);
+            else hon6_li_wmma<false, true><<<g2, 256, 0, ctx.stream()>>>(q_d, (const char *) k16.get(), w_d, m_d, dst_d, n_batch, n_kv,
+                nb1, nb3, nbq1, nbq2, nbq3, (size_t) 128 * sizeof(half), 0, nbw1, nbw3, nbm1, nbm3, nem3, li_xm, rg_d);
+        } else
         if (fa || (swg && k->type == GGML_TYPE_F32)) {
             const dim3 g2(grid.y, fa && fa->mode == 1 ? (fa->nch + 3) / 4 : grid.x, grid.z);
             static const int li_xm = getenv("HON6_LI_XM") ? atoi(getenv("HON6_LI_XM")) : 0;

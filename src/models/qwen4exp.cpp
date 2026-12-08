@@ -570,8 +570,20 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
         }
 
+        // hon6：延迟合并（参考 gufo HcCombine prior）：注意力这次只出归一化、不写残差，FFN 那次一起加
+        static const bool hon6_defer = !getenv("HON6_HCDEFER") || atoi(getenv("HON6_HCDEFER")) != 0;
+        const bool ffn_pn_next = il + 1 < n_layer && !hparams.is_ple(il + 1) && !(il + 1 == n_layer - 1 && crop_before_nextn(inp_out_ids));
+        ggml_tensor * res_before_attn = res_hc;
         auto pn_attn = build_hc_combine_norm(res_hc, cur, attn_mix.inject, model.layers[il].hc_ffn_norm, il);
-        res_hc = pn_attn.first;
+        ggml_tensor * defer_x = nullptr, * defer_inj = nullptr;
+        if (hon6_defer && ffn_pn_next && pn_attn.second && pn_attn.first->view_src &&
+                pn_attn.first->view_src->op == GGML_OP_HON6_HC_POST_NORM && il != n_layer - 1) {
+            ggml_hon6_hc_post_norm_set_defer(pn_attn.first->view_src, 1, nullptr, nullptr);
+            defer_x = cur; defer_inj = attn_mix.inject;
+            res_hc = res_before_attn;   // 残差保持注意力之前的值，FFN 合并时补上
+        } else {
+            res_hc = pn_attn.first;
+        }
 
         hc_mix ffn_mix = build_hc_mix(res_hc,
                 model.layers[il].hc_ffn_norm,
@@ -588,9 +600,29 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         // 下一层不是 PLE 层时，顺带把下一层注意力前的归一化也算掉
         if (il + 1 < n_layer && !hparams.is_ple(il + 1) && !(il + 1 == n_layer - 1 && crop_before_nextn(inp_out_ids))) {
             auto pn_ffn = build_hc_combine_norm(res_hc, cur, ffn_mix.inject, model.layers[il + 1].hc_attn_norm, il);
+            if (defer_x && pn_ffn.second && pn_ffn.first->view_src && pn_ffn.first->view_src->op == GGML_OP_HON6_HC_POST_NORM) {
+                ggml_hon6_hc_post_norm_set_defer(pn_ffn.first->view_src, 0, defer_x, defer_inj);
+                defer_x = nullptr;
+            } else if (defer_x) {
+                // 退回两步合并：先补注意力那次
+                ggml_tensor * r1 = build_hc_combine(res_hc, defer_x, defer_inj, il);
+                defer_x = nullptr;
+                pn_ffn = build_hc_combine_norm(r1, cur, ffn_mix.inject, model.layers[il + 1].hc_attn_norm, il);
+            }
+            // MoE 收尾并进这次合并（pn_ffn 的 x 就是 MOE_DOWN 时）
+            static const bool hon6_moefuse = !getenv("HON6_MOEFUSE") || atoi(getenv("HON6_MOEFUSE")) != 0;
+            if (hon6_moefuse && pn_ffn.second && pn_ffn.first->view_src && pn_ffn.first->view_src->op == GGML_OP_HON6_HC_POST_NORM &&
+                    pn_ffn.first->view_src->src[0] == cur && cur->op == GGML_OP_HON6_MOE_DOWN) {
+                if (ggml_hon6_moe_down_set_raw(cur)) {
+                    // 合并内核要读路由权重、共享专家输出与门：挂成它的输入，分配器才不会提前回收这几块内存
+                    ggml_tensor * pnn = pn_ffn.first->view_src;
+                    pnn->src[6] = cur->src[3]; pnn->src[7] = cur->src[4]; pnn->src[8] = cur->src[5];
+                }
+            }
             res_hc = pn_ffn.first;
             hon6_xn_next = pn_ffn.second;
         } else {
+            if (defer_x) { res_hc = build_hc_combine(res_hc, defer_x, defer_inj, il); defer_x = nullptr; }
             res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
             hon6_xn_next = nullptr;
         }
@@ -1077,6 +1109,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         if (k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && !inp->self_k_rot[il] && !inp->self_v_rot[il]) {
             // hon6 稀疏注意力：只在选中的格子上算
             ggml_tensor * cur = ggml_hon6_sparse_attn(ctx0, q, k, v, top_k, hon6_score, hon6_blocks, hon6_extra, kq_scale);
+            if (hon6_pos) cur->src[7] = hon6_pos;   // gufo 稀疏注意力（HON6_SA40）读 pos[0]
             cb(cur, "hon6_sparse_attn", il);
             return ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]);
         }
@@ -1149,6 +1182,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
     // Apply IMRoPE
+    hon6_pos = inp_pos;
     Qcur = build_rope(Qcur, inp_pos, il);
     Kcur = build_rope(Kcur, inp_pos, il);
 
@@ -1204,9 +1238,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
     ggml_tensor * beta  = nullptr;
     ggml_tensor * alpha = nullptr;
+    ggml_tensor * ba_all = nullptr;   // hon6：GDN 融合直接读 [beta | alpha]
     if (model.layers[il].ssm_beta_alpha_cat) {
         // beta and alpha read the same input: one matmul, then the beta rows and the alpha rows
         ggml_tensor * ba = build_lora_mm(model.layers[il].ssm_beta_alpha_cat, cur);
+        ba_all = ba;
         cb(ba, "beta_alpha", il);
 
         beta  = ggml_view_4d(ctx0, ba, 1, num_v_heads, n_seq_tokens, n_seqs,
@@ -1262,6 +1298,27 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     conv_output_silu = ggml_silu(ctx0, conv_output_proper);
     }
     cb(conv_output_silu, "conv_output_silu", il);
+
+    // hon6：读入用 gufo v0.40 的 GDN 融合内核（q/k 归一化 + 门控递推 + RMSNorm×sigmoid(z) 一次启动）
+    static const bool hon6_gdn40 = !getenv("HON6_GDN40") || atoi(getenv("HON6_GDN40")) != 0;   // 12-06 默认开：4K +8%、32K +7%
+    if (hon6_gdn40 && conv_tok && ba_all && ggml_is_contiguous(ba_all) && ggml_is_contiguous(conv_output_silu) && !cparams.rs_replay &&
+            n_seqs == 1 && n_seq_tokens >= 64 && head_k_dim == 128 && head_v_dim == 128) {
+        ggml_tensor * z_2d = ggml_view_2d(ctx0, z, head_v_dim * num_v_heads, n_seq_tokens, z->nb[1], 0);
+        ggml_tensor * fused = ggml_hon6_gdn40(ctx0, conv_output_silu, ba_all, model.layers[il].ssm_a, model.layers[il].ssm_dt, z_2d,
+                model.layers[il].ssm_norm, state, (int) num_k_heads, (int) num_v_heads, hparams.f_norm_rms_eps);
+        cb(fused, "hon6_gdn40", il);
+        const int64_t n_out = head_v_dim * num_v_heads * n_seq_tokens;
+        ggml_tensor * new_state = ggml_view_1d(ctx0, fused, head_v_dim * head_v_dim * num_v_heads, n_out * ggml_element_size(fused));
+        const auto kv_head = inp->mctx->get_head();
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state,
+                ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1],
+                    kv_head * hparams.n_embd_s() * ggml_element_size(ssm_states_all))));
+        ggml_tensor * out2d = ggml_view_2d(ctx0, fused, head_v_dim * num_v_heads, n_seq_tokens,
+                ggml_row_size(fused->type, head_v_dim * num_v_heads), 0);
+        cur = build_lora_mm(model.layers[il].ssm_out, out2d);
+        cb(cur, "linear_attn_out", il);
+        return cur;
+    }
 
     ggml_tensor * conv_qkv_mix = conv_output_silu;
 

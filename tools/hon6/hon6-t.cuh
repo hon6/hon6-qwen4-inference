@@ -5,7 +5,16 @@
 
 namespace hon6 {
 
-constexpr int TMAX = 4;
+constexpr int TMAX = 16;
+#ifndef HON6_DBG_MDOLD
+#define HON6_DBG_MDOLD 0
+#endif
+#ifndef HC_RPW
+#define HC_RPW 1   // hc_down 每波行数（2、4 实测在波动内）
+#endif
+#ifndef HON6_HCX
+#define HON6_HCX 0   // 消融：1 跳过 hc_down 点积，2 跳过 up_mix 点积
+#endif
 constexpr int LOS = 260;   // lo 每 token 的步长（256 低秩 + 4 inject）
 
 // ---------- 超连接：分路 RMSNorm → xn16（f16），rms ----------
@@ -32,13 +41,21 @@ __global__ void __launch_bounds__(256) k3_hc_prep(const float * __restrict__ res
     if (threadIdx.x < HC) rms[t * HC + threadIdx.x] = rr[threadIdx.x];
 }
 
+// 预取：本 lane 按 128B 一条读一个字，把一段权重提前拉进 L2；返回值留到内核最后再用，避免编译器等它
+__device__ __forceinline__ uint32_t pf_span(const uint8_t * p, int bytes) {
+    uint32_t v = 0;
+    for (int o = (threadIdx.x & 31) * 128; o < bytes; o += 32 * 128) v ^= *(const uint32_t *) (p + o);
+    return v;
+}
+__device__ __forceinline__ void pf_sink(uint32_t v) { if (v == 0x9E3779B9u && threadIdx.x == 1023) asm volatile("" :: "v"(v)); }
+
 // ---------- 超连接降维：lo[t][r] = W_r·xn16[t] / HC ----------
 template <int T>
 __global__ void __launch_bounds__(256) k3_hc_down(const _Float16 * __restrict__ xn16, const uint8_t * __restrict__ Wt, int64_t rbytes, int nlo, float * __restrict__ lo) {
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     for (int r = blockIdx.x * 8 + wave; r < nlo; r += gridDim.x * 8) {
         float acc[T];
-        wave_row_dot_t<12, T>(Wt + (int64_t) r * rbytes, HD / 256, (const uint4 *) xn16, HD / 8, acc);
+        wave_row_dot_tx<T>(Wt + (int64_t) r * rbytes, HD / 256, (int) (rbytes / (HD / 256)), (const uint4 *) xn16, HD / 8, acc);
 #pragma unroll
         for (int t = 0; t < T; ++t) { const float v = wave_sum(acc[t]); if (lane == 0) lo[t * LOS + r] = v / HC; }
     }
@@ -75,7 +92,7 @@ __global__ void __launch_bounds__(256) k4_hc_down(const float * __restrict__ res
     __syncthreads();
     for (int r = blockIdx.x * 8 + wave; r < nlo; r += gridDim.x * 8) {
         float acc[T];
-        wave_row_dot_t<12, T>(Wt + (int64_t) r * rbytes, HD / 256, xh, HD / 8, acc);
+        wave_row_dot_tx<T>(Wt + (int64_t) r * rbytes, HD / 256, (int) (rbytes / (HD / 256)), xh, HD / 8, acc);
 #pragma unroll
         for (int t = 0; t < T; ++t) { const float v = wave_sum(acc[t]); if (lane == 0) lo[t * LOS + r] = v / HC; }
     }
@@ -83,13 +100,17 @@ __global__ void __launch_bounds__(256) k4_hc_down(const float * __restrict__ res
 
 
 // ---------- 超连接降维（按路拆 K）：块 (行组, s) 只读第 s 路残差，部分和写 lo4[s][t*LOS+r]，由 up_mix 汇总 ----------
-template <int T>
+template <int T, int RPW = HC_RPW>
 __device__ __forceinline__ void k5_hc_down_body(const float * __restrict__ res, const float * __restrict__ w_norm,
         const uint8_t * __restrict__ Wt, int64_t rbytes, int nlo, float * __restrict__ lo4, float * __restrict__ rms_out, float eps, const int bx, const int by) {
     __shared__ uint4 xh[T * NE / 8];
     __shared__ float red[T][8], rr[T];
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int s = by;
+    static const bool pfz = true;
+    uint32_t pfv = 0;
+    { const int r = (bx * 8 + wave) * RPW; const int bpsb = (int) (rbytes / (HD / 256));
+      if (pfz && r < nlo) pfv = pf_span(Wt + (int64_t) r * rbytes + (int64_t) s * (NE / 256) * bpsb, (NE / 256) * bpsb); }
     _Float16 * xs = (_Float16 *) xh;
     float4 a[T][2];
 #pragma unroll
@@ -98,6 +119,7 @@ __device__ __forceinline__ void k5_hc_down_body(const float * __restrict__ res, 
         float ss = 0.f;
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
+            if (HON6_HCX & 4) a[t][j] = make_float4(1.f, 1.f, 1.f, 1.f); else
             a[t][j] = *(const float4 *) (r + (threadIdx.x + j * 256) * 4);
             ss += a[t][j].x * a[t][j].x + a[t][j].y * a[t][j].y + a[t][j].z * a[t][j].z + a[t][j].w * a[t][j].w;
         }
@@ -119,23 +141,28 @@ __device__ __forceinline__ void k5_hc_down_body(const float * __restrict__ res, 
             const int c = (threadIdx.x + j * 256) * 4;
             const float4 w = *(const float4 *) (w_norm + s * NE + c);
             _Float16 h[4] = {(_Float16) (a[t][j].x * k * w.x), (_Float16) (a[t][j].y * k * w.y), (_Float16) (a[t][j].z * k * w.z), (_Float16) (a[t][j].w * k * w.w)};
-            *(uint2 *) (xs + t * NE + c) = *(const uint2 *) h;
+            if (!(HON6_HCX & 8)) *(uint2 *) (xs + t * NE + c) = *(const uint2 *) h;
         }
     }
     if (bx == 0 && threadIdx.x < T) rms_out[threadIdx.x * HC + s] = rr[threadIdx.x];
     __syncthreads();
-    const int r = bx * 8 + wave;
+    for (int k = 0; k < RPW; ++k) {   // 每波 RPW 行：块数少、前段（RMS、转 f16）摊薄
+    const int r = (bx * 8 + wave) * RPW + k;
     if (r < nlo) {
         float acc[T];
-        wave_row_dot_t<12, T>(Wt + (int64_t) r * rbytes + (int64_t) s * (NE / 256) * 144, NE / 256, xh, NE / 8, acc);
+        { const int bpsb = (int) (rbytes / (HD / 256));
+        if (HON6_HCX & 1) { for (int t = 0; t < T; ++t) acc[t] = 0.f; } else
+        wave_row_dot_tx<T>(Wt + (int64_t) r * rbytes + (int64_t) s * (NE / 256) * bpsb, NE / 256, bpsb, xh, NE / 8, acc); }
 #pragma unroll
         for (int t = 0; t < T; ++t) { const float v = wave_sum(acc[t]); if (lane == 0) lo4[s * TMAX * LOS + t * LOS + r] = v / HC; }
     }
+    }
+    pf_sink(pfv);
 }
-template <int T>
+template <int T, int RPW = HC_RPW>
 __global__ void __launch_bounds__(256) k5_hc_down(const float * __restrict__ res, const float * __restrict__ w_norm,
         const uint8_t * __restrict__ Wt, int64_t rbytes, int nlo, float * __restrict__ lo4, float * __restrict__ rms_out, float eps) {
-    k5_hc_down_body<T>(res, w_norm, Wt, rbytes, nlo, lo4, rms_out, eps, blockIdx.x, blockIdx.y);
+    k5_hc_down_body<T, RPW>(res, w_norm, Wt, rbytes, nlo, lo4, rms_out, eps, blockIdx.x, blockIdx.y);
 }
 
 // ---------- 超连接升维 + 混合 ----------
@@ -145,6 +172,9 @@ __device__ __forceinline__ void k3_hc_up_mix_body(const float * __restrict__ lo,
         float * __restrict__ mixed, _Float16 * __restrict__ mixed16, const float * __restrict__ lo4, float * __restrict__ lo_out, int nlo, const int bx, const int gx) {
     __shared__ uint4 xh[T * 32];
     _Float16 * xs = (_Float16 *) xh;
+    uint32_t pfv = 0;
+    { const int w = threadIdx.x >> 5, d = bx * 8 + w, l = threadIdx.x & 31;
+      if (d < NE && l < 4) pfv = *(const uint32_t *) (Wt + (int64_t) (l * NE + d) * rbytes); }
     if (lo4) {
         for (int i = threadIdx.x; i < T * 256; i += 256) {
             const int o = (i / 256) * LOS + (i % 256);
@@ -158,18 +188,22 @@ __device__ __forceinline__ void k3_hc_up_mix_body(const float * __restrict__ lo,
     for (int i = threadIdx.x; i < T * 256; i += 256) xs[i] = (_Float16) siluf(lo[(i / 256) * LOS + (i % 256)]);
     __syncthreads();
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, l8 = lane & 7, s = lane >> 3;
+    q2_dispatch((int) rbytes, [&](auto Q) {
+    using QW = decltype(Q);
     for (int d = bx * 8 + wave; d < NE; d += gx * 8) {
-        const auto p = Q2<12>::load(Wt + (int64_t) (s * NE + d) * rbytes, l8);
+        const auto p = QW::load(Wt + (int64_t) (s * NE + d) * rbytes, l8);
         const float wn = w_norm[s * NE + d];
 #pragma unroll
         for (int t = 0; t < T; ++t) {
-            const float g = group8_sum(Q2<12>::dot(p, l8, XSb{xh + t * 32, nullptr}));
+            const float g = (HON6_HCX & 2) ? 0.f : group8_sum(QW::dot(p, l8, XSb{xh + t * 32, nullptr}));
             float m = res[(int64_t) t * HD + s * NE + d] * rms[t * HC + s] * wn * sigmoidf(g);
             m += __shfl_xor(m, 8, 32);
             m += __shfl_xor(m, 16, 32);
             if (lane == 0) { mixed[t * NE + d] = m / HC; mixed16[t * NE + d] = (_Float16) (m / HC); }
         }
     }
+    });
+    pf_sink(pfv);
 }
 template <int T>
 __global__ void __launch_bounds__(256) k3_hc_up_mix(const float * __restrict__ lo, const uint8_t * __restrict__ Wt, int64_t rbytes,
@@ -632,6 +666,7 @@ __global__ void __launch_bounds__(256) k8_attn_merge(const float * __restrict__ 
 }
 
 // ---------- 多段合并矩阵乘（T 个 token）----------
+constexpr int MVR = 4;   // 多 token 时每波同时算的行数
 struct Mv3Seg { const uint8_t * w; int64_t rbytes; int nrows; int type; int epi; float * y; int ldy; float scale; int rpw; };
 struct Mv3Group {
     Mv3Seg s[6]; int n; int blk_start[7];
@@ -639,7 +674,86 @@ struct Mv3Group {
     unsigned long long * amax;                    // EPI_ARGMAX：amax[t]
 };
 
+typedef _Float16 wmv_v16h __attribute__((ext_vector_type(16)));
+typedef float    wmv_v8f  __attribute__((ext_vector_type(8)));
+// 多 token 稠密矩阵乘（q4_K，WMMA）：一个块算 16 行 × 最多 16 个 token，8 个波按超级块分摊 K，LDS 归约。
+// 权重在寄存器里反量化成 f16 后喂 WMMA，T 个 token 共用一次反量化（逐 token 点积版 T 大时寄存器溢出）。
+// 返回本线程负责的 (行 m = tid/16, token n = tid%16) 的结果
 template <int T>
+__device__ __forceinline__ float wmv_q4k_block(const uint8_t * __restrict__ W, int64_t rb, int row0, int nrows, int K, const _Float16 * __restrict__ x16) {
+    __shared__ uint4 wl[8][16 * 9 + 1];   // 每波一份：16 行 × 一个超级块（9 个 16B）；算完复用作归约区
+    float (*red)[16][17] = (float (*)[16][17]) &wl[0][0];
+    static_assert(sizeof(wl) >= sizeof(float) * 8 * 16 * 17, "归约区放得下");
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int nsb = K / 256, iters = (nsb + 7) / 8;
+    const bool tok_ok = l16 < T;
+    const _Float16 * xr = x16 + (int64_t) (tok_ok ? l16 : 0) * K;
+    wmv_v8f c = {0, 0, 0, 0, 0, 0, 0, 0};
+    const h2_t off = {(_Float16) 1024, (_Float16) 1024};
+    uint4 * my = wl[wave];
+    for (int it = 0; it < iters; ++it) {
+        const int sb = it * 8 + wave;
+        if (sb < nsb) {
+            // 合并读：9 个 lane 读一行连续的 144B
+#pragma unroll
+            for (int k = 0; k < 5; ++k) {
+                const int idx = lane + 32 * k;
+                if (idx < 144) {
+                    const int rr = idx / 9, part = idx % 9;
+                    my[idx] = ldw16(W + (int64_t) min(row0 + rr, nrows - 1) * rb + (int64_t) sb * 144 + part * 16);
+                }
+            }
+        }
+        __syncthreads();
+        if (sb < nsb) {
+        const uint4 * rowp = my + l16 * 9;
+        const uint4 hd = rowp[0];
+        const h2_t dd = as_h2(hd.x);
+        const float d = (float) dd.x, dm = (float) dd.y;
+#pragma unroll
+        for (int j2 = 0; j2 < 4; ++j2) {
+            int s1, m1, s2, m2; k_sm_bits(hd.y, hd.z, hd.w, 2 * j2, s1, m1); k_sm_bits(hd.y, hd.z, hd.w, 2 * j2 + 1, s2, m2);
+            // 放大 2^10 再转 f16：小权重不落进次正规数（否则 PPL +0.5%），结果最后乘回
+            constexpr float SC = 1024.f;
+            const _Float16 a1 = (_Float16) (SC * d * s1), b1 = (_Float16) (-SC * dm * m1), a2 = (_Float16) (SC * d * s2), b2 = (_Float16) (-SC * dm * m2);
+#pragma unroll
+            for (int hf = 0; hf < 2; ++hf) {
+                const uint4 q = rowp[1 + 2 * j2 + hf];
+                const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
+                uint32_t al[8], ah[8];
+#pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    b4_deq(qw[m] & 0x0F0F0F0Fu, off, h2_t{a1, a1}, h2_t{b1, b1}, al[2 * m], al[2 * m + 1]);
+                    b4_deq((qw[m] >> 4) & 0x0F0F0F0Fu, off, h2_t{a2, a2}, h2_t{b2, b2}, ah[2 * m], ah[2 * m + 1]);
+                }
+                const int k_lo = sb * 256 + 64 * j2 + 16 * hf, k_hi = k_lo + 32;
+                uint4 x0 = {0, 0, 0, 0}, x1 = {0, 0, 0, 0}, x2 = {0, 0, 0, 0}, x3 = {0, 0, 0, 0};
+                if (tok_ok) { x0 = *(const uint4 *) (xr + k_lo); x1 = *(const uint4 *) (xr + k_lo + 8); x2 = *(const uint4 *) (xr + k_hi); x3 = *(const uint4 *) (xr + k_hi + 8); }
+                wmv_v16h A, B;
+                __builtin_memcpy(&A, al, 32);
+                { uint4 xx[2] = {x0, x1}; __builtin_memcpy(&B, xx, 32); }
+                c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(A, B, c);
+                __builtin_memcpy(&A, ah, 32);
+                { uint4 xx[2] = {x2, x3}; __builtin_memcpy(&B, xx, 32); }
+                c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(A, B, c);
+            }
+        }
+        }
+        __syncthreads();
+    }
+    // c[i]：行 2i+hi，token l16
+#pragma unroll
+    for (int i = 0; i < 8; ++i) red[wave][2 * i + hi][l16] = c[i];
+    __syncthreads();
+    const int m = threadIdx.x >> 4, n = threadIdx.x & 15;
+    float v = 0.f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) v += red[w][m][n];
+    __syncthreads();
+    return v * (1.f / 1024.f);
+}
+
+template <int T, int WF = 0>   // WF：整组同一种 k 量化格式时编译期固定（只生成一条路径，省寄存器）；0 为通用
 __device__ __forceinline__ void mv_group_body(const Mv3Group & g, const float * __restrict__ x, const _Float16 * __restrict__ x16, int K, const int vblk) {
     __shared__ unsigned long long sbest[8][T];
     int si = 0;
@@ -650,15 +764,40 @@ __device__ __forceinline__ void mv_group_body(const Mv3Group & g, const float * 
     unsigned long long best[T];
 #pragma unroll
     for (int t = 0; t < T; ++t) best[t] = 0;
+    auto epi = [&](int row, float v, int t) {
+        if (sg.epi == EPI_HCPOST) {
+#pragma unroll
+            for (int s = 0; s < HC; ++s) g.res[(int64_t) t * HD + s * NE + row] += 2.f * sigmoidf(g.inj[t * LOS + s]) * v;
+        } else {
+            sg.y[(int64_t) t * sg.ldy + row] = v * sg.scale;
+            if (sg.epi == EPI_ARGMAX) { const unsigned long long kk = amax_key(v, row); best[t] = kk > best[t] ? kk : best[t]; }
+        }
+    };
+    // 多 token：一个波同时算 MVR 行（主机已把 rpw 设成 MVR），x 读一次给多行用
+    if (T > 1 && sg.rpw == MVR && (sg.type == 12 || sg.type == 13 || sg.type == 14 || sg.type == 8)) {
+        const uint8_t * rows[MVR]; bool ok[MVR]; int rid[MVR];
+#pragma unroll
+        for (int k = 0; k < MVR; ++k) { rid[k] = (lblk * MVR + k) * 8 + wave; ok[k] = rid[k] < sg.nrows; rows[k] = sg.w + (int64_t) (ok[k] ? rid[k] : 0) * sg.rbytes; }
+        float acc[MVR][T];
+        const int bpsb = sg.type == 12 ? 144 : sg.type == 13 ? 176 : sg.type == 8 ? 272 : 210;
+        wave_rows_dot_tx<T, MVR>(rows, ok, nsb, bpsb, (const uint4 *) x16, K / 8, acc);
+#pragma unroll
+        for (int k = 0; k < MVR; ++k)
+#pragma unroll
+            for (int t = 0; t < T; ++t) { const float v = wave_sum(acc[k][t]); if (lane == 0 && ok[k]) epi(rid[k], v, t); }
+    } else
     for (int k = 0; k < sg.rpw; ++k) {
         const int row = (lblk * sg.rpw + k) * 8 + wave;
         if (row >= sg.nrows) break;
         const uint8_t * wr = sg.w + (int64_t) row * sg.rbytes;
         float acc[T];
+        if constexpr (WF != 0) wave_row_dot_t<WF, T>(wr, nsb, (const uint4 *) x16, K / 8, acc);
+        else
         switch (sg.type) {
             case 12: wave_row_dot_t<12, T>(wr, nsb, (const uint4 *) x16, K / 8, acc); break;
             case 13: wave_row_dot_t<13, T>(wr, nsb, (const uint4 *) x16, K / 8, acc); break;
             case 14: wave_row_dot_t<14, T>(wr, nsb, (const uint4 *) x16, K / 8, acc); break;
+            case 8:  wave_row_dot_t<8, T>(wr, nsb, (const uint4 *) x16, K / 8, acc); break;
             case 1: wave_row_dot_h_t<T>(wr, K, x, acc); break;
             default:
 #pragma unroll
@@ -687,11 +826,46 @@ __device__ __forceinline__ void mv_group_body(const Mv3Group & g, const float * 
             for (int i = 0; i < 8; ++i) b = sbest[i][threadIdx.x] > b ? sbest[i][threadIdx.x] : b;
             atomicMax(g.amax + threadIdx.x, b);
         }
+        __syncthreads();   // 跨步循环里下一轮还要写 sbest
     }
 }
+// WMMA 专用内核（只含 WMMA 路径，寄存器不被逐 token 点积路径拖高）
 template <int T>
+__global__ void __launch_bounds__(256) k_wmv(Mv3Group g, const _Float16 * __restrict__ x16, int K) {
+    __shared__ unsigned long long kk[16][16];
+    int si = 0;
+    const int vblk = blockIdx.x;
+    while (si + 1 < g.n && vblk >= g.blk_start[si + 1]) ++si;
+    const Mv3Seg sg = g.s[si];
+    const int row0 = (vblk - g.blk_start[si]) * 16;
+    const float v = wmv_q4k_block<T>(sg.w, sg.rbytes, row0, sg.nrows, K, x16);
+    const int m = threadIdx.x >> 4, n = threadIdx.x & 15, row = row0 + m;
+    const bool ok = n < T && row < sg.nrows;
+    if (sg.epi == EPI_ARGMAX) {
+        kk[m][n] = ok ? amax_key(v, row) : 0ull;
+        if (ok) sg.y[(int64_t) n * sg.ldy + row] = v * sg.scale;
+        __syncthreads();
+        if (threadIdx.x < T) { unsigned long long b = 0; for (int i = 0; i < 16; ++i) b = kk[i][threadIdx.x] > b ? kk[i][threadIdx.x] : b; atomicMax(g.amax + threadIdx.x, b); }
+    } else if (ok) {
+        if (sg.epi == EPI_HCPOST) {
+#pragma unroll
+            for (int s = 0; s < HC; ++s) g.res[(int64_t) n * HD + s * NE + row] += 2.f * sigmoidf(g.inj[n * LOS + s]) * v;
+        } else sg.y[(int64_t) n * sg.ldy + row] = v * sg.scale;
+    }
+}
+
+template <int T, int WF = 0>
 __global__ void __launch_bounds__(256) k3_mv_group(Mv3Group g, const float * __restrict__ x, const _Float16 * __restrict__ x16, int K) {
-    mv_group_body<T>(g, x, x16, K, blockIdx.x);
+    mv_group_body<T, WF>(g, x, x16, K, blockIdx.x);
+}
+// 多 token 版：T 份 f16 输入先装进 LDS（动态 T*K*2 字节），块按虚拟块跨步循环，摊薄装载
+template <int T>
+__global__ void __launch_bounds__(256) k3_mv_group_s(Mv3Group g, const float * __restrict__ x, const _Float16 * __restrict__ x16, int K, int nblk) {
+    extern __shared__ uint4 xs_dyn[];
+    const uint4 * src = (const uint4 *) x16;
+    for (int i = threadIdx.x; i < T * K / 8; i += 256) xs_dyn[i] = src[i];
+    __syncthreads();
+    for (int vb = blockIdx.x; vb < nblk; vb += gridDim.x) mv_group_body<T>(g, x, (const _Float16 *) xs_dyn, K, vb);
 }
 __global__ void k3_amax_reset(unsigned long long * a, int T) { if (threadIdx.x < T) a[threadIdx.x] = 0ull; }
 __global__ void k3_amax_read(const unsigned long long * a, int32_t * out, int T) {
@@ -710,6 +884,7 @@ struct GdnT {
     float * out; _Float16 * out16;                     // [T][n_v*128]
     int n_k, n_v, conv_ch, T;
     float eps;
+    float * S; float * pend;                         // 延迟提交（k4_gdn）：已提交状态一份；待补记录 [TMAX][n_v][257] = k[128] | δ[128] | decay
 };
 
 // 一个块 = 一个 v 头，512 线程：线程 (j = tid/4, r = tid%4) 管状态第 j 列的第 r*32..r*32+31 行
@@ -791,6 +966,102 @@ __global__ void __launch_bounds__(512) k3_gdn(GdnT a) {
         __syncthreads();
     }
 }
+
+__global__ void __launch_bounds__(512) k4_gdn(GdnT a) {
+    constexpr int D = 128, RP = 32;
+    const int h = blockIdx.x, tid = threadIdx.x;
+    const int j = tid >> 2, r = tid & 3, lane = tid & 31, w = tid >> 5;
+    const int hk = h % a.n_k;
+    const int s0 = *a.slot;
+    const float * conv_in = a.conv_base[s0];
+    __shared__ float sq[D], sk[D], red[16], red2[16];
+    // 卷积：线程 0..383 各管一个通道（q 0..127，k 128..255，v 256..383）
+    const int kind = tid >> 7, ci = tid & 127;
+    const int cch = kind == 0 ? hk * D + ci : kind == 1 ? a.n_k * D + hk * D + ci : 2 * a.n_k * D + h * D + ci;
+    float wc[4] = {0, 0, 0, 0}, win[3] = {0, 0, 0};
+    if (kind < 3) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) wc[k] = a.conv_w[(int64_t) cch * 4 + k];
+#pragma unroll
+        for (int k = 0; k < 3; ++k) win[k] = conv_in[(int64_t) k * a.conv_ch + cch];
+    }
+    const bool own = kind == 2 || (kind < 2 && h < a.n_k);
+    __shared__ float sv[D];
+
+    float * Sc = a.S + (int64_t) h * D * D + (int64_t) j * D + r * RP;
+    float col[RP];
+#pragma unroll
+    for (int i = 0; i < RP; i += 4) { const float4 v = *(const float4 *) (Sc + i); col[i] = v.x; col[i + 1] = v.y; col[i + 2] = v.z; col[i + 3] = v.w; }
+    // 先补上一步被接受的 token：S ← decay·S + k⊗δ（运算顺序与逐 token 更新一致，结果逐位相同）
+    const int np = a.slot[1];
+    for (int p = 0; p < np; ++p) {
+        const float * P = a.pend + ((int64_t) p * a.n_v + h) * 257;
+        const float dec = P[256], dj = P[128 + j];
+#pragma unroll
+        for (int i = 0; i < RP; ++i) { col[i] = __fmul_rn(col[i], dec); col[i] = __fmaf_rn(P[r * RP + i], dj, col[i]); }
+    }
+    if (np > 0) {
+#pragma unroll
+        for (int i = 0; i < RP; i += 4) *(float4 *) (Sc + i) = float4{col[i], col[i + 1], col[i + 2], col[i + 3]};
+    }
+    __syncthreads();   // 本块读完旧记录再覆盖
+
+    for (int t = 0; t < a.T; ++t) {
+        const float * qkv = a.qkvz + (int64_t) t * a.qs;
+        float xv = 0.f;
+        if (kind < 3) {
+            const float x = qkv[cch];
+            float y = wc[3] * x + wc[0] * win[0] + wc[1] * win[1] + wc[2] * win[2];
+            xv = siluf(y);
+            win[0] = win[1]; win[1] = win[2]; win[2] = x;
+            if (own) {
+#pragma unroll
+                for (int k = 0; k < 3; ++k) a.conv_base[(s0 + 1 + t) % (TMAX + 1)][(int64_t) k * a.conv_ch + cch] = win[k];
+            }
+        }
+        // q、k 的 L2 范数（波 0..3 是 q，4..7 是 k）
+        const float sqv = wave_sum(xv * xv);
+        if (lane == 0) red[w] = sqv;
+        __syncthreads();
+        if (kind == 0) sq[ci] = xv * rsqrtf(red[0] + red[1] + red[2] + red[3] + a.eps);
+        else if (kind == 1) sk[ci] = xv * rsqrtf(red[4] + red[5] + red[6] + red[7] + a.eps);
+        else if (kind == 2) sv[ci] = xv;
+        __syncthreads();
+        const float * bat = a.ba + (int64_t) t * a.bs;
+        const float beta = sigmoidf(bat[h]);
+        const float decay = __expf(softplusf(bat[a.n_v + h] + a.dt_bias[h]) * a.ssm_a[h]);
+        float dot = 0.f;
+#pragma unroll
+        for (int i = 0; i < RP; ++i) { col[i] *= decay; dot += col[i] * sk[r * RP + i]; }
+        dot += __shfl_xor(dot, 1, 32); dot += __shfl_xor(dot, 2, 32);
+        const float delta = (sv[j] - dot) * beta;
+        float o = 0.f;
+#pragma unroll
+        for (int i = 0; i < RP; ++i) { col[i] += sk[r * RP + i] * delta; o += col[i] * sq[r * RP + i]; }
+        {   // 记下本 token 的 k、δ、decay，留待提交时补到状态上
+            float * P = a.pend + ((int64_t) t * a.n_v + h) * 257;
+            if (kind == 1) P[ci] = sk[ci];
+            if (r == 0) P[128 + j] = delta;
+            if (tid == 0) P[256] = decay;
+        }
+        o += __shfl_xor(o, 1, 32); o += __shfl_xor(o, 2, 32);
+        o *= rsqrtf((float) D);
+        // 门控 RMSNorm（128 个输出，每 4 个线程同一个值，只算 r==0 的）
+        const float oo = wave_sum(r == 0 ? o * o : 0.f);
+        if (lane == 0) red2[w] = oo;
+        __syncthreads();
+        float tot = 0.f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) tot += red2[i];
+        if (r == 0) {
+            const float ov = o * rsqrtf(tot / D + a.eps) * a.norm_w[j] * sigmoidf(qkv[a.conv_ch + h * D + j]);
+            a.out[(int64_t) t * a.n_v * D + h * D + j] = ov;
+            a.out16[(int64_t) t * a.n_v * D + h * D + j] = (_Float16) ov;
+        }
+        __syncthreads();
+    }
+}
+
 
 // v8：NR 个线程分一列（NR=8 → 1024 线程，每线程 16 行），提高访存并行度
 template <int NR>
@@ -960,8 +1231,7 @@ __device__ __forceinline__ void k3_route_body(const float * __restrict__ logits,
         h16[t * HS + 8 * ff + c] = (_Float16) (siluf(gs[t * ff + c]) * us[t * ff + c] * sigmoidf(sg[t]));
     }
     // 波 t 负责 token t：每 lane 8 个 logit，softmax，8 轮波内取最大
-    if (w < T) {
-        const int t = w;
+    for (int t = w; t < T; t += 8) {   // 波 w 管 token w、w+8
         float v[8];
         const float4 a0 = *(const float4 *) (logits + t * 256 + lane * 8), a1 = *(const float4 *) (logits + t * 256 + lane * 8 + 4);
         v[0] = a0.x; v[1] = a0.y; v[2] = a0.z; v[3] = a0.w; v[4] = a1.x; v[5] = a1.y; v[6] = a1.z; v[7] = a1.w;
@@ -1048,7 +1318,10 @@ __global__ void __launch_bounds__(256) k3_moe_gu(const MoeRoute * __restrict__ r
         if (q < nq) {
             const int u = q / ff, j = q % ff;
             const int64_t row = (int64_t) uexp[u] * ff + j;
-            wave_row_dot_t<13, T>((half ? Wu : Wg) + row * rbytes, NE / 256, (const uint4 *) x16, NE / 8, v);
+            unsigned m = 0;
+#pragma unroll
+            for (int t = 0; t < T; ++t) m |= (uslot[u][t] >= 0 ? 1u : 0u) << t;
+            wave_row_dot_tmx<T>((half ? Wu : Wg) + row * rbytes, NE / 256, (int) (rbytes / (NE / 256)), (const uint4 *) x16, NE / 8, m, v);
 #pragma unroll
             for (int t = 0; t < T; ++t) v[t] = wave_sum(v[t]);
             if (half == 0 && lane == 0) {
@@ -1192,12 +1465,21 @@ __global__ void __launch_bounds__(256) k8_moe_gu(const MoeRoute * __restrict__ r
 }
 
 // ---------- MoE gate/up（无同步版）：gate 行、up 行平铺到所有波，结果写 gu[(half*32+u)*ff+j][t] ----------
-template <int T>
+template <int T, bool STAGE = false>
 __device__ __forceinline__ void k6_moe_gu_body(const MoeRoute * __restrict__ rt, const uint8_t * __restrict__ Wg, const uint8_t * __restrict__ Wu,
         int64_t rbytes, int ff, const _Float16 * __restrict__ x16, float * __restrict__ gu, const int bx, const int gx) {
     __shared__ int uexp[8 * T];
+    __shared__ unsigned umask[8 * T];   // 并集专家 u 被哪些 token 选中
+    __shared__ uint4 xs[STAGE && T > 1 ? T * NE / 8 : 1];
     const int nu = rt->nu;
-    if (threadIdx.x < nu) uexp[threadIdx.x] = rt->uexp[threadIdx.x];
+    if (threadIdx.x < nu) {
+        uexp[threadIdx.x] = rt->uexp[threadIdx.x];
+        unsigned m = 0;
+#pragma unroll
+        for (int t = 0; t < T; ++t) m |= (rt->uslot[threadIdx.x][t] >= 0 ? 1u : 0u) << t;
+        umask[threadIdx.x] = m;
+    }
+    if constexpr (STAGE && T > 1) { for (int i = threadIdx.x; i < T * NE / 8; i += 256) xs[i] = ((const uint4 *) x16)[i]; x16 = (const _Float16 *) xs; }
     __syncthreads();
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int nq = 2 * nu * ff;
@@ -1205,14 +1487,15 @@ __device__ __forceinline__ void k6_moe_gu_body(const MoeRoute * __restrict__ rt,
         const int half = q & 1, r = q >> 1, u = r / ff, j = r % ff;
         const int64_t row = (int64_t) uexp[u] * ff + j;
         float v[T];
-        wave_row_dot_t<13, T>((half ? Wu : Wg) + row * rbytes, NE / 256, (const uint4 *) x16, NE / 8, v);
+        if (T > 1) wave_row_dot_tmx<T>((half ? Wu : Wg) + row * rbytes, NE / 256, (int) (rbytes / (NE / 256)), (const uint4 *) x16, NE / 8, umask[u], v);
+        else wave_row_dot_tx<T>((half ? Wu : Wg) + row * rbytes, NE / 256, (int) (rbytes / (NE / 256)), (const uint4 *) x16, NE / 8, v);
 #pragma unroll
         for (int t = 0; t < T; ++t) v[t] = wave_sum(v[t]);
         if (lane < T) {
             float o = v[0];
 #pragma unroll
             for (int t = 1; t < T; ++t) if (lane == t) o = v[t];
-            gu[((half * 32 + u) * ff + j) * TMAX + lane] = o;
+            gu[((half * 8 * TMAX + u) * ff + j) * TMAX + lane] = o;
         }
     }
 }
@@ -1228,8 +1511,9 @@ __device__ __forceinline__ void k6_moe_act_body(const MoeRoute * __restrict__ rt
     const int nu = rt->nu;
     for (int i = bx * 256 + threadIdx.x; i < nu * ff; i += gx * 256) {
         const int u = i / ff, j = i % ff;
-        const float4 g = *(const float4 *) (gu + (int64_t) i * TMAX), up = *(const float4 *) (gu + (int64_t) (32 * ff + i) * TMAX);
-        const float gg[4] = {g.x, g.y, g.z, g.w}, uu[4] = {up.x, up.y, up.z, up.w};
+        float gg[T], uu[T];
+#pragma unroll
+        for (int t = 0; t < T; ++t) { gg[t] = gu[(int64_t) i * TMAX + t]; uu[t] = gu[(int64_t) (8 * TMAX * ff + i) * TMAX + t]; }
 #pragma unroll
         for (int t = 0; t < T; ++t) {
             const int k = rt->uslot[u][t];
@@ -1244,11 +1528,21 @@ __global__ void __launch_bounds__(256) k6_moe_act(const MoeRoute * __restrict__ 
 
 template <int T>
 __device__ __forceinline__ void k3_moe_down_body(const uint8_t * __restrict__ Wd, int64_t rbd, const MoeRoute * __restrict__ rt, const _Float16 * __restrict__ h16, int ff,
-        const uint8_t * __restrict__ Wsh, int64_t rbs, float * __restrict__ res, const float * __restrict__ inj, const int bx, const int gx) {
+        const uint8_t * __restrict__ Wsh, int64_t rbs, float * __restrict__ res, const float * __restrict__ inj, const int bx, const int gx, const int t0 = 0) {
+#if HON6_DBG_MDOLD
     __shared__ int uexp[8 * T];
     __shared__ int8_t uslot[8 * T][T];
+#else
+    __shared__ int uexp[8 * TMAX];        // 分批时并集是全部 token 的，按 TMAX 定尺寸
+    __shared__ int8_t uslot[8 * TMAX][T];
+#endif
     const int nu = rt->nu;
-    if (threadIdx.x < nu) { uexp[threadIdx.x] = rt->uexp[threadIdx.x]; for (int t = 0; t < T; ++t) uslot[threadIdx.x][t] = rt->uslot[threadIdx.x][t]; }
+    __shared__ bool uuse[8 * TMAX];   // 分批时：本批 token 有没有选这个专家（没选的跳过，不读权重）
+    if (threadIdx.x < nu) {
+        uexp[threadIdx.x] = rt->uexp[threadIdx.x]; bool any = false;
+        for (int t = 0; t < T; ++t) { uslot[threadIdx.x][t] = rt->uslot[threadIdx.x][t0 + t]; any = any || rt->uslot[threadIdx.x][t0 + t] >= 0; }
+        uuse[threadIdx.x] = any;
+    }
     __syncthreads();
     const int wave = threadIdx.x >> 5, lane = threadIdx.x & 31, l8 = lane & 7, grp = lane >> 3;
     const int nsb_e = ff / 256, HS8 = 9 * ff / 8;
@@ -1260,26 +1554,32 @@ __device__ __forceinline__ void k3_moe_down_body(const uint8_t * __restrict__ Wd
         for (int t = 0; t < T; ++t) acc[t] = 0.f;
         constexpr int PF = 3;
         const int LE = nu * nsb_e;
+        q2_dispatch((int) (rbd / nsb_e), [&](auto Q) {
+        using QW = decltype(Q);
         for (int i0 = grp; i0 < LE; i0 += 4 * PF) {
-            Q2<14>::Pre p[PF];
+            typename QW::Pre p[PF];
 #pragma unroll
-            for (int q = 0; q < PF; ++q) { const int i = i0 + 4 * q; if (i < LE) {
+            for (int q = 0; q < PF; ++q) { const int i = i0 + 4 * q; if (i < LE && uuse[i / nsb_e]) {
                 const int u = i / nsb_e, k = i % nsb_e;
-                p[q] = Q2<14>::load(Wd + ((int64_t) uexp[u] * NE + row) * rbd + (int64_t) k * Q2<14>::bytes, l8); } }
+                p[q] = QW::load(Wd + ((int64_t) uexp[u] * NE + row) * rbd + (int64_t) k * QW::bytes, l8); } }
 #pragma unroll
-            for (int q = 0; q < PF; ++q) { const int i = i0 + 4 * q; if (i < LE) {
+            for (int q = 0; q < PF; ++q) { const int i = i0 + 4 * q; if (i < LE && uuse[i / nsb_e]) {
                 const int u = i / nsb_e, k = i % nsb_e;
 #pragma unroll
                 for (int t = 0; t < T; ++t) {
                     const int s = uslot[u][t];
-                    if (s >= 0) acc[t] += Q2<14>::dot(p[q], l8, XSb{hx + t * HS8 + (s * ff + k * 256) / 8, nullptr});
+                    if (s >= 0) acc[t] += QW::dot(p[q], l8, XSb{hx + t * HS8 + (s * ff + k * 256) / 8, nullptr});
                 } } }
         }
+        });
+        q2_dispatch((int) (rbs / nsb_e), [&](auto Q) {
+        using QW = decltype(Q);
         for (int k = grp; k < nsb_e; k += 4) {
-            const auto p = Q2<12>::load(Wsh + (int64_t) row * rbs + (int64_t) k * Q2<12>::bytes, l8);
+            const auto p = QW::load(Wsh + (int64_t) row * rbs + (int64_t) k * QW::bytes, l8);
 #pragma unroll
-            for (int t = 0; t < T; ++t) acc[t] += Q2<12>::dot(p, l8, XSb{hx + t * HS8 + (8 * ff + k * 256) / 8, nullptr});
+            for (int t = 0; t < T; ++t) acc[t] += QW::dot(p, l8, XSb{hx + t * HS8 + (8 * ff + k * 256) / 8, nullptr});
         }
+        });
 #pragma unroll
         for (int t = 0; t < T; ++t) {
             const float v = wave_sum(acc[t]);
@@ -1292,8 +1592,8 @@ __device__ __forceinline__ void k3_moe_down_body(const uint8_t * __restrict__ Wd
 }
 template <int T>
 __global__ void __launch_bounds__(256) k3_moe_down(const uint8_t * __restrict__ Wd, int64_t rbd, const MoeRoute * __restrict__ rt, const _Float16 * __restrict__ h16, int ff,
-        const uint8_t * __restrict__ Wsh, int64_t rbs, float * __restrict__ res, const float * __restrict__ inj) {
-    k3_moe_down_body<T>(Wd, rbd, rt, h16, ff, Wsh, rbs, res, inj, blockIdx.x, gridDim.x);
+        const uint8_t * __restrict__ Wsh, int64_t rbs, float * __restrict__ res, const float * __restrict__ inj, int t0 = 0) {
+    k3_moe_down_body<T>(Wd, rbd, rt, h16, ff, Wsh, rbs, res, inj, blockIdx.x, gridDim.x, t0);
 }
 
 // ---------- MTP 输入：x16[t][s] = f16(concat(rmsnorm(e_t)*enorm, (rmsnorm(h_t 整体)*hnorm)[s])) ----------

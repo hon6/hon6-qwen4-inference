@@ -421,6 +421,7 @@ extern "C" {
         GGML_OP_HON6_MOE_DOWN,
         GGML_OP_HON6_HC_POST_NORM,
         GGML_OP_HON6_NORM_SIGGATE,
+        GGML_OP_HON6_GDN40,
 
         GGML_OP_UNARY,
 
@@ -2604,6 +2605,15 @@ extern "C" {
     // hon6：token 布局卷积输出的前 n_norm 个通道按 128 一组做 l2 归一化（GDN 的 q/k）
     GGML_API bool ggml_hon6_dwconv_tok_set_l2(struct ggml_tensor * t, int n_norm, float eps);
     GGML_API bool ggml_hon6_moe_link_f16(struct ggml_tensor * down);
+    // hon6：超连接合并延迟（参考 gufo）：defer=1 不写回残差（只出归一化）；x_prior/inj_prior 非空时先加上一次的输出再加本次
+    // hon6：MOE_DOWN 原样输出 f16 专家行，加权求和并进紧接着的 hc_post_norm（参考 gufo HcCombineMoeF16）
+    GGML_API bool ggml_hon6_moe_down_set_raw(struct ggml_tensor * down);
+    GGML_API void ggml_hon6_hc_post_norm_set_defer(struct ggml_tensor * pn, int defer, struct ggml_tensor * x_prior, struct ggml_tensor * inj_prior);
+    // hon6：千问4 GDN 读入融合（gufo v0.40 GdnPrefillKernel）：卷积后的行 → q/k 归一化 + 门控递推 + RMSNorm×sigmoid(z)
+    // 结果 f32 一维：[v_heads*d*T 输出 | v_heads*d*d 新状态]
+    GGML_API struct ggml_tensor * ggml_hon6_gdn40(struct ggml_context * ctx, struct ggml_tensor * conv, struct ggml_tensor * ba,
+            struct ggml_tensor * a, struct ggml_tensor * dt, struct ggml_tensor * z, struct ggml_tensor * norm_w, struct ggml_tensor * state,
+            int k_heads, int v_heads, float eps);
     // hon6：标记索引器打分只给选前 k（k 个）和稀疏注意力用，CUDA 后端可把两者融合、不写出完整打分
     GGML_API void ggml_hon6_li_mark_topk(struct ggml_tensor * score, int k);
     GGML_API bool ggml_hon6_moe_down_add_shexp(struct ggml_tensor * t, struct ggml_tensor * sh, struct ggml_tensor * sg);

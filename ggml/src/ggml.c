@@ -1105,6 +1105,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "HON6_MOE_DOWN",
     "HON6_HC_POST_NORM",
     "HON6_NORM_SIGGATE",
+    "HON6_GDN40",
 
     "UNARY",
 
@@ -1126,7 +1127,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1228,6 +1229,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "hon6_moe_down(x, ids, down)",
     "hon6_hc_post_norm(x, res, inject, w_norm)",
     "hon6_norm_siggate(x, w, z)",
+    "hon6_gdn40(conv, ba, a, dt, z, w, s)",
 
     "unary(x)",
 
@@ -1249,7 +1251,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+static_assert(GGML_OP_COUNT == 108, "GGML_OP_COUNT != 108");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6831,6 +6833,19 @@ bool ggml_hon6_moe_down_add_shexp(struct ggml_tensor * t, struct ggml_tensor * s
 
 // ggml_hon6_hc_post_norm
 
+bool ggml_hon6_moe_down_set_raw(struct ggml_tensor * down) {
+    if (down->op != GGML_OP_HON6_MOE_DOWN || ggml_get_op_params_i32(down, 0) != 1) return false;
+    ggml_set_op_params_i32(down, 3, 1);
+    return true;
+}
+
+void ggml_hon6_hc_post_norm_set_defer(struct ggml_tensor * pn, int defer, struct ggml_tensor * x_prior, struct ggml_tensor * inj_prior) {
+    GGML_ASSERT(pn->op == GGML_OP_HON6_HC_POST_NORM);
+    ggml_set_op_params_i32(pn, 2, defer);
+    pn->src[4] = x_prior;
+    pn->src[5] = inj_prior;
+}
+
 void ggml_hon6_hc_post_norm_set_i8ok(struct ggml_tensor * t) {
     GGML_ASSERT(t->op == GGML_OP_HON6_HC_POST_NORM);
     ggml_set_op_params_i32(t, 1, 1);
@@ -6853,6 +6868,30 @@ struct ggml_tensor * ggml_hon6_hc_post_norm(
     result->src[1] = res;
     result->src[2] = inject;
     result->src[3] = w_norm;
+    return result;
+}
+
+// ggml_hon6_gdn40
+
+struct ggml_tensor * ggml_hon6_gdn40(struct ggml_context * ctx, struct ggml_tensor * conv, struct ggml_tensor * ba,
+        struct ggml_tensor * a, struct ggml_tensor * dt, struct ggml_tensor * z, struct ggml_tensor * norm_w, struct ggml_tensor * state,
+        int k_heads, int v_heads, float eps) {
+    GGML_ASSERT(conv->type == GGML_TYPE_F32 && ba->type == GGML_TYPE_F32 && z->type == GGML_TYPE_F32 && state->type == GGML_TYPE_F32);
+    const int64_t d = norm_w->ne[0];
+    const int64_t T = ggml_nelements(conv) / (2 * k_heads * d + v_heads * d);
+    GGML_ASSERT(ggml_nelements(state) == v_heads * d * d);
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, v_heads * d * T + v_heads * d * d);
+    ggml_set_op_params_i32(result, 0, k_heads);
+    ggml_set_op_params_i32(result, 1, v_heads);
+    ggml_set_op_params_f32(result, 2, eps);
+    result->op     = GGML_OP_HON6_GDN40;
+    result->src[0] = conv;
+    result->src[1] = ba;
+    result->src[2] = a;
+    result->src[3] = dt;
+    result->src[4] = z;
+    result->src[5] = norm_w;
+    result->src[6] = state;
     return result;
 }
 

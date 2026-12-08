@@ -67,6 +67,9 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 //
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first = false);
 
+// hon6rt：只检查 token 是否符合语法（没有语法时总是 true），不采样、不推进状态
+bool common_sampler_token_ok(struct common_sampler * gsmpl, llama_token token);
+
 // generalized version of common_sampler_sample
 //
 // will cross-reference the sampled tokens with a batch of draft tokens and accept those that match

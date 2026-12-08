@@ -6,6 +6,9 @@
 #include <hip/hip_fp16.h>
 #include <stdint.h>
 
+#ifndef HON6_U1T
+#define HON6_U1T 4
+#endif
 namespace hon6 {
 
 typedef _Float16 h2_t __attribute__((ext_vector_type(2)));
@@ -60,6 +63,23 @@ __device__ __forceinline__ void ld_x16(const uint4 * xh, int pos, uint32_t (&w)[
 
 template <int W> struct Q2;
 
+// 反量化后的一段：lane 管的 32 个权重已是 f16（w[0..7] 对应 x[lo..lo+16)，w[8..15] 对应 x[hi..hi+16)）
+struct Deq { uint32_t w[16]; int lo, hi; };
+__device__ __forceinline__ uint32_t h2_fma(uint32_t v, h2_t a, h2_t b) { return __builtin_bit_cast(uint32_t, as_h2(v) * a + b); }
+// 4 个 0..255 字节 → 两个 half2 的 (n - off)·a + b（先拼 1024+n，再减 1024+off，再 fma）
+__device__ __forceinline__ void b4_deq(uint32_t n, h2_t off, h2_t a, h2_t b, uint32_t & lo, uint32_t & hi) {
+    uint32_t x, y; b4_to_h2(n, x, y);
+    lo = __builtin_bit_cast(uint32_t, (as_h2(x) - off) * a + b);
+    hi = __builtin_bit_cast(uint32_t, (as_h2(y) - off) * a + b);
+}
+__device__ __forceinline__ float deq_dot(const Deq & q, const uint4 * xh) {
+    uint32_t xa[8], xb[8]; ld_x16(xh, q.lo, xa); ld_x16(xh, q.hi, xb);
+    float acc = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) { acc = fdot2(q.w[k], xa[k], acc); acc = fdot2(q.w[8 + k], xb[k], acc); }
+    return acc;
+}
+
 // ---- q4_K：144B = d,dmin | scales[12] | qs[128] ----
 template <> struct Q2<12> {
     static constexpr int bytes = 144;
@@ -78,6 +98,19 @@ template <> struct Q2<12> {
         const uint32_t qh[4] = {(p.q.x >> 4) & 0x0F0F0F0Fu, (p.q.y >> 4) & 0x0F0F0F0Fu, (p.q.z >> 4) & 0x0F0F0F0Fu, (p.q.w >> 4) & 0x0F0F0F0Fu};
         const float sl = dot16(ql, xa, 0.f) - 1024.f * sxa, sh = dot16(qh, xb, 0.f) - 1024.f * sxb;
         return (float) dd.x * (s1 * sl + s2 * sh) - (float) dd.y * (m1 * sxa + m2 * sxb);
+    }
+    static __device__ __forceinline__ void deq(const Pre & p, int l8, Deq & o) {
+        const int j = l8 >> 1, hf = l8 & 1; o.lo = 64 * j + 16 * hf; o.hi = o.lo + 32;
+        int s1, m1, s2, m2; k_sm_bits(p.h.y, p.h.z, p.h.w, 2 * j, s1, m1); k_sm_bits(p.h.y, p.h.z, p.h.w, 2 * j + 1, s2, m2);
+        const h2_t dd = as_h2(p.h.x); const float d = (float) dd.x, dm = (float) dd.y;
+        const h2_t off = {(_Float16) 1024, (_Float16) 1024};
+        const _Float16 a1 = (_Float16) (d * s1), b1 = (_Float16) (-dm * m1), a2 = (_Float16) (d * s2), b2 = (_Float16) (-dm * m2);
+        const uint32_t q[4] = {p.q.x, p.q.y, p.q.z, p.q.w};
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            b4_deq(q[m] & 0x0F0F0F0Fu, off, h2_t{a1, a1}, h2_t{b1, b1}, o.w[2 * m], o.w[2 * m + 1]);
+            b4_deq((q[m] >> 4) & 0x0F0F0F0Fu, off, h2_t{a2, a2}, h2_t{b2, b2}, o.w[8 + 2 * m], o.w[8 + 2 * m + 1]);
+        }
     }
 };
 
@@ -104,6 +137,19 @@ template <> struct Q2<13> {
         }
         const float sl = dot16(ql, xa, 0.f) - 1024.f * sxa, sh = dot16(qhh, xb, 0.f) - 1024.f * sxb;
         return (float) dd.x * (s1 * sl + s2 * sh) - (float) dd.y * (m1 * sxa + m2 * sxb);
+    }
+    static __device__ __forceinline__ void deq(const Pre & p, int l8, Deq & o) {
+        const int j = l8 >> 1, hf = l8 & 1; o.lo = 64 * j + 16 * hf; o.hi = o.lo + 32;
+        int s1, m1, s2, m2; k_sm_bits(p.h.y, p.h.z, p.h.w, 2 * j, s1, m1); k_sm_bits(p.h.y, p.h.z, p.h.w, 2 * j + 1, s2, m2);
+        const h2_t dd = as_h2(p.h.x); const float d = (float) dd.x, dm = (float) dd.y;
+        const h2_t off = {(_Float16) 1024, (_Float16) 1024};
+        const _Float16 a1 = (_Float16) (d * s1), b1 = (_Float16) (-dm * m1), a2 = (_Float16) (d * s2), b2 = (_Float16) (-dm * m2);
+        const uint32_t q[4] = {p.q.x, p.q.y, p.q.z, p.q.w}, hb[4] = {p.qh.x, p.qh.y, p.qh.z, p.qh.w};
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            b4_deq((q[m] & 0x0F0F0F0Fu) | (((hb[m] >> (2 * j)) & 0x01010101u) << 4), off, h2_t{a1, a1}, h2_t{b1, b1}, o.w[2 * m], o.w[2 * m + 1]);
+            b4_deq(((q[m] >> 4) & 0x0F0F0F0Fu) | (((hb[m] >> (2 * j + 1)) & 0x01010101u) << 4), off, h2_t{a2, a2}, h2_t{b2, b2}, o.w[8 + 2 * m], o.w[8 + 2 * m + 1]);
+        }
     }
 };
 
@@ -145,7 +191,99 @@ template <> struct Q2<14> {
         const float d = __half2float(__ushort_as_half(p.d));
         return d * ((float) (int8_t) (p.sc & 0xFF) * sl + (float) (int8_t) (p.sc >> 8) * sh);
     }
+    static __device__ __forceinline__ void deq(const Pre & p, int l8, Deq & o) {
+        const int ip = l8 >> 2, bb = (l8 >> 1) & 1, a = l8 & 1;
+        o.lo = 128 * ip + 32 * bb + 16 * a; o.hi = o.lo + 64;
+        const float d = __half2float(__ushort_as_half(p.d));
+        const _Float16 a1 = (_Float16) (d * (float) (int8_t) (p.sc & 0xFF)), a2 = (_Float16) (d * (float) (int8_t) (p.sc >> 8));
+        const h2_t off = {(_Float16) 1056, (_Float16) 1056}, z = {(_Float16) 0, (_Float16) 0};
+        const uint32_t q[4] = {p.ql.x, p.ql.y, p.ql.z, p.ql.w}, hb[4] = {p.qh.x, p.qh.y, p.qh.z, p.qh.w};
+        const int shl = 2 * bb, shh = 2 * bb + 4;
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            b4_deq((q[m] & 0x0F0F0F0Fu) | (((hb[m] >> shl) & 0x03030303u) << 4), off, h2_t{a1, a1}, z, o.w[2 * m], o.w[2 * m + 1]);
+            b4_deq(((q[m] >> 4) & 0x0F0F0F0Fu) | (((hb[m] >> shh) & 0x03030303u) << 4), off, h2_t{a2, a2}, z, o.w[8 + 2 * m], o.w[8 + 2 * m + 1]);
+        }
+    }
 };
+
+// ---- q8_0：一个超级块 = 8 个 34B 小块（d | qs[32] int8），lane l8 管第 l8 个小块 ----
+template <> struct Q2<8> {
+    static constexpr int bytes = 272;
+    struct Pre { uint4 a, b; uint16_t d; };
+    static __device__ __forceinline__ Pre load(const uint8_t * b, int l8) {
+        const uint8_t * p = b + 34 * l8;
+        return Pre{ld16_a2(p + 2), ld16_a2(p + 18), __builtin_nontemporal_load((const uint16_t *) p)};
+    }
+    static __device__ __forceinline__ float dot(const Pre & p, int l8, XSb x) {
+        const int lo = 32 * l8, hi = lo + 16;
+        uint32_t xa[8], xb[8]; ld_x16(x.xh, lo, xa); ld_x16(x.xh, hi, xb);
+        const float sxa = x.s16 ? x.s16[lo >> 4] : sum16(xa), sxb = x.s16 ? x.s16[hi >> 4] : sum16(xb);
+        // int8 异或 0x80 变成 0..255，拼成 1024+u 的 half，最后扣掉 1152·Σx
+        const uint32_t va[4] = {p.a.x ^ 0x80808080u, p.a.y ^ 0x80808080u, p.a.z ^ 0x80808080u, p.a.w ^ 0x80808080u};
+        const uint32_t vb[4] = {p.b.x ^ 0x80808080u, p.b.y ^ 0x80808080u, p.b.z ^ 0x80808080u, p.b.w ^ 0x80808080u};
+        const float r = (dot16(va, xa, 0.f) - 1152.f * sxa) + (dot16(vb, xb, 0.f) - 1152.f * sxb);
+        return __half2float(__ushort_as_half(p.d)) * r;
+    }
+    static __device__ __forceinline__ void deq(const Pre & p, int l8, Deq & o) {
+        o.lo = 32 * l8; o.hi = o.lo + 16;
+        const _Float16 dh = __builtin_bit_cast(_Float16, p.d);
+        const h2_t off = {(_Float16) 1152, (_Float16) 1152}, a = {dh, dh}, z = {(_Float16) 0, (_Float16) 0};
+        const uint32_t va[4] = {p.a.x, p.a.y, p.a.z, p.a.w}, vb[4] = {p.b.x, p.b.y, p.b.z, p.b.w};
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            b4_deq(va[m] ^ 0x80808080u, off, a, z, o.w[2 * m], o.w[2 * m + 1]);
+            b4_deq(vb[m] ^ 0x80808080u, off, a, z, o.w[8 + 2 * m], o.w[8 + 2 * m + 1]);
+        }
+    }
+};
+
+// ---- iq4_xs：136B = d(f16) | scales_h(u16) | scales_l[4] | qs[128]；lane l8 管第 l8 个 32 元小块 ----
+// 码本 kvalues_iq4nl 加 128 后是 0..255 的字节：低 8 项、高 8 项各用一次 v_perm 查，再按半字节第 3 位挑
+__device__ __forceinline__ uint32_t iq4nl_lut(uint32_t n) {   // n：4 个半字节（每字节低 4 位）
+    const uint32_t lo = __builtin_amdgcn_perm(0x766A5D4Fu, 0x3F2D1801u, n & 0x07070707u);   // 79,93,106,118 | 1,24,45,63
+    const uint32_t hi = __builtin_amdgcn_perm(0xF1D9C5B5u, 0xA6998D81u, n & 0x07070707u);   // 181,197,217,241 | 129,141,153,166
+    const uint32_t m = ((n >> 3) & 0x01010101u) * 0xFFu;
+    return (lo & ~m) | (hi & m);
+}
+template <> struct Q2<23> {
+    static constexpr int bytes = 136;
+    struct Pre { uint32_t q[4]; uint32_t h0, h1; };
+    typedef unsigned int u2v_t __attribute__((ext_vector_type(2)));
+    static __device__ __forceinline__ Pre load(const uint8_t * b, int l8) {
+        Pre p;   // 超级块 136B 只保证 8 字节对齐：qs 用两次 8 字节读，头 8 字节一次读
+        const u2v_t a0 = __builtin_nontemporal_load((const u2v_t *) (b + 8 + 16 * l8));
+        const u2v_t a1 = __builtin_nontemporal_load((const u2v_t *) (b + 16 + 16 * l8));
+        const u2v_t h = __builtin_nontemporal_load((const u2v_t *) b);
+        p.q[0] = a0.x; p.q[1] = a0.y; p.q[2] = a1.x; p.q[3] = a1.y; p.h0 = h.x; p.h1 = h.y;
+        return p;
+    }
+    static __device__ __forceinline__ float dot(const Pre & p, int l8, XSb x) {
+        const int lo = 32 * l8, hi = lo + 16;
+        uint32_t xa[8], xb[8]; ld_x16(x.xh, lo, xa); ld_x16(x.xh, hi, xb);
+        const float sxa = x.s16 ? x.s16[lo >> 4] : sum16(xa), sxb = x.s16 ? x.s16[hi >> 4] : sum16(xb);
+        uint32_t ul[4], uh[4];
+#pragma unroll
+        for (int m = 0; m < 4; ++m) { ul[m] = iq4nl_lut(p.q[m] & 0x0F0F0F0Fu); uh[m] = iq4nl_lut((p.q[m] >> 4) & 0x0F0F0F0Fu); }
+        // 值 = 码本(n)，存的是 码本+128，拼 1024+u 后共扣 1152·Σx
+        const float r = (dot16(ul, xa, 0.f) - 1152.f * sxa) + (dot16(uh, xb, 0.f) - 1152.f * sxb);
+        const int sh = (p.h0 >> 16) & 0xFFFF;
+        const int ls = ((p.h1 >> (4 * l8)) & 0xF) | (((sh >> (2 * l8)) & 3) << 4);
+        return __half2float(__ushort_as_half((unsigned short) (p.h0 & 0xFFFF))) * (float) (ls - 32) * r;
+    }
+};
+
+// 按每超级块字节数选格式（144 q4_K、176 q5_K、210 q6_K、272 q8_0、136 iq4_xs），f 收到 Q2<W> 的空对象
+template <typename F>
+__device__ __forceinline__ void q2_dispatch(int bpsb, F f) {
+    switch (bpsb) {
+        case 144: f(Q2<12>{}); break;
+        case 176: f(Q2<13>{}); break;
+        case 272: f(Q2<8>{}); break;
+        case 136: f(Q2<23>{}); break;
+        default:  f(Q2<14>{}); break;
+    }
+}
 
 // ---- 把 x 转 f16 写进 LDS（块内全部线程参与）。f(i) 给出第 i 个输入值 ----
 template <typename F>
@@ -191,7 +329,7 @@ __device__ __forceinline__ float group8_sum(float v) {
 
 namespace hon6 {
 // T 个 token 一起：权重读一次，和 T 份输入（间隔 xstride 个 uint4）分别点积
-template <int W, int T, int U = 2>
+template <int W, int T, int U = (T > HON6_U1T ? 1 : 2)>   // T 大时只预取 1 个超级块，省寄存器
 __device__ __forceinline__ void wave_row_dot_t(const uint8_t * __restrict__ row, int nsb, const uint4 * xh, int xstride, float (&acc)[T]) {
     const int lane = threadIdx.x & 31, l8 = lane & 7, g = lane >> 3;
     using Q = Q2<W>;
@@ -203,8 +341,94 @@ __device__ __forceinline__ void wave_row_dot_t(const uint8_t * __restrict__ row,
         for (int u = 0; u < U; ++u) { const int sb = sb0 + 4 * u; if (sb < nsb) p[u] = Q::load(row + (int64_t) sb * Q::bytes, l8); }
 #pragma unroll
         for (int u = 0; u < U; ++u) { const int sb = sb0 + 4 * u; if (sb < nsb) {
+#ifndef HON6_DEQ_DOT   // 先反量化再复用：实测更慢（寄存器多），默认走逐 token 解包
 #pragma unroll
-            for (int t = 0; t < T; ++t) acc[t] += Q::dot(p[u], l8, XSb{xh + t * xstride + sb * 32, nullptr}); } }
+            for (int t = 0; t < T; ++t) {
+#ifdef HON6_SB
+                if (T > HON6_SB) __builtin_amdgcn_sched_barrier(0);   // 不让编译器把所有 token 的 x 提前装进寄存器
+#endif
+                acc[t] += Q::dot(p[u], l8, XSb{xh + t * xstride + sb * 32, nullptr}); } } }
+#else
+            Deq q; Q::deq(p[u], l8, q);
+#pragma unroll
+            for (int t = 0; t < T; ++t) acc[t] += deq_dot(q, xh + t * xstride + sb * 32); } }
+#endif
+    }
+}
+// R 行 × T 个 token：每个超级块 lane 读一次 x、给 R 行复用（多 token 时 x 的缓存读量降到 1/R）
+template <int W, int T, int R>
+__device__ __forceinline__ void wave_rows_dot_t(const uint8_t * const (&rows)[R], const bool (&ok)[R], int nsb, const uint4 * xh, int xstride, float (&acc)[R][T]) {
+    const int lane = threadIdx.x & 31, l8 = lane & 7, g = lane >> 3;
+    using Q = Q2<W>;
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int t = 0; t < T; ++t) acc[r][t] = 0.f;
+    for (int sb = g; sb < nsb; sb += 4) {
+        typename Q::Pre p[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) if (ok[r]) p[r] = Q::load(rows[r] + (int64_t) sb * Q::bytes, l8);
+        Deq q[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) if (ok[r]) Q::deq(p[r], l8, q[r]);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            uint32_t xa[8], xb[8]; ld_x16(xh + t * xstride + sb * 32, q[0].lo, xa); ld_x16(xh + t * xstride + sb * 32, q[0].hi, xb);
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                float a = acc[r][t];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) { a = fdot2(q[r].w[k], xa[k], a); a = fdot2(q[r].w[8 + k], xb[k], a); }
+                acc[r][t] = a;
+            }
+        }
+    }
+}
+template <int T, int R>
+__device__ __forceinline__ void wave_rows_dot_tx(const uint8_t * const (&rows)[R], const bool (&ok)[R], int nsb, int bpsb, const uint4 * xh, int xstride, float (&acc)[R][T]) {
+    switch (bpsb) {
+        case 144: wave_rows_dot_t<12, T, R>(rows, ok, nsb, xh, xstride, acc); break;
+        case 176: wave_rows_dot_t<13, T, R>(rows, ok, nsb, xh, xstride, acc); break;
+        case 272: wave_rows_dot_t<8, T, R>(rows, ok, nsb, xh, xstride, acc); break;
+        default:  wave_rows_dot_t<14, T, R>(rows, ok, nsb, xh, xstride, acc); break;
+    }
+}
+// 同 wave_row_dot_t，但只算 mask 里置位的 token（MoE：只算路由到本专家的 token；mask 在波内一致，分支不发散）
+template <int W, int T, int U = (T > HON6_U1T ? 1 : 2)>   // T 大时只预取 1 个超级块，省寄存器
+__device__ __forceinline__ void wave_row_dot_tm(const uint8_t * __restrict__ row, int nsb, const uint4 * xh, int xstride, unsigned mask, float (&acc)[T]) {
+    const int lane = threadIdx.x & 31, l8 = lane & 7, g = lane >> 3;
+    using Q = Q2<W>;
+#pragma unroll
+    for (int t = 0; t < T; ++t) acc[t] = 0.f;
+    for (int sb0 = g; sb0 < nsb; sb0 += 4 * U) {
+        typename Q::Pre p[U];
+#pragma unroll
+        for (int u = 0; u < U; ++u) { const int sb = sb0 + 4 * u; if (sb < nsb) p[u] = Q::load(row + (int64_t) sb * Q::bytes, l8); }
+#pragma unroll
+        for (int u = 0; u < U; ++u) { const int sb = sb0 + 4 * u; if (sb < nsb) {
+#pragma unroll
+            for (int t = 0; t < T; ++t) if (mask >> t & 1) acc[t] += Q::dot(p[u], l8, XSb{xh + t * xstride + sb * 32, nullptr}); } }
+    }
+}
+template <int T>
+__device__ __forceinline__ void wave_row_dot_tmx(const uint8_t * __restrict__ row, int nsb, int bpsb, const uint4 * xh, int xstride, unsigned mask, float (&acc)[T]) {
+    switch (bpsb) {
+        case 144: wave_row_dot_tm<12, T>(row, nsb, xh, xstride, mask, acc); break;
+        case 176: wave_row_dot_tm<13, T>(row, nsb, xh, xstride, mask, acc); break;
+        case 272: wave_row_dot_tm<8, T>(row, nsb, xh, xstride, mask, acc); break;
+        case 136: wave_row_dot_tm<23, T>(row, nsb, xh, xstride, mask, acc); break;
+        default:  wave_row_dot_tm<14, T>(row, nsb, xh, xstride, mask, acc); break;
+    }
+}
+// 同上，格式按每超级块字节数运行时选
+template <int T, int U = 2>
+__device__ __forceinline__ void wave_row_dot_tx(const uint8_t * __restrict__ row, int nsb, int bpsb, const uint4 * xh, int xstride, float (&acc)[T]) {
+    switch (bpsb) {
+        case 144: wave_row_dot_t<12, T, U>(row, nsb, xh, xstride, acc); break;
+        case 176: wave_row_dot_t<13, T, U>(row, nsb, xh, xstride, acc); break;
+        case 272: wave_row_dot_t<8, T, U>(row, nsb, xh, xstride, acc); break;
+        case 136: wave_row_dot_t<23, T, U>(row, nsb, xh, xstride, acc); break;
+        default:  wave_row_dot_t<14, T, U>(row, nsb, xh, xstride, acc); break;
     }
 }
 } // namespace hon6

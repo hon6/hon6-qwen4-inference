@@ -21,6 +21,42 @@
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
+#include <dlfcn.h>
+
+// ---------------- hon6rt：用 hon6t 的投机生成接管单路生成（HON6_RT=库路径 启用） ----------------
+// 读入仍走 llama.cpp（前缀缓存、多模态等照旧）；第一个 token 采样完后把这一路的状态迁到 hon6t，
+// 由它连续生成（猜词 + MTP 草稿、显卡采样、逐位置验证，输出分布不变），每个 token 照常走 process_token；
+// 结束后把新 token 用 llama.cpp 补读一遍，保证下一轮前缀缓存一致。
+struct hon6rt_sampling { float temp; int top_k; float top_p; float min_p; uint64_t seed; };
+struct hon6rt_api {
+    void * lib = nullptr, * h = nullptr; bool tried = false;
+    void * (*create)(const llama_model *, int) = nullptr;
+    int (*import_)(void *, llama_context *, int, const int32_t *, int) = nullptr;
+    int (*gen)(void *, int32_t, const hon6rt_sampling *, bool (*)(int32_t, void *), void *, int *, int *) = nullptr;
+    void (*fill)(void *, llama_context *, int, int, int, const int32_t *) = nullptr;
+    int (*import_mtp)(void *, llama_context *, int, int) = nullptr;
+    bool nextn_on = false;
+    bool ready(llama_context * ctx, int n_ctx) {
+        if (h) return true;
+        if (tried) return false;
+        tried = true;
+        const char * path = getenv("HON6_RT");
+        if (!path || !*path) return false;
+        lib = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
+        if (!lib) { LOG_ERR("hon6rt: dlopen %s 失败: %s\n", path, dlerror()); return false; }
+        create  = (decltype(create))  dlsym(lib, "hon6rt_create");
+        import_ = (decltype(import_)) dlsym(lib, "hon6rt_import");
+        gen     = (decltype(gen))     dlsym(lib, "hon6rt_generate");
+        fill    = (decltype(fill))    dlsym(lib, "hon6rt_mtp_fill");
+        import_mtp = (decltype(import_mtp)) dlsym(lib, "hon6rt_import_mtp");
+        if (!create || !import_ || !gen || !fill) { LOG_ERR("hon6rt: 符号缺失\n"); return false; }
+        h = create(llama_get_model(ctx), n_ctx);
+        LOG_INF("hon6rt: 已加载 %s，上下文 %d\n", path, n_ctx);
+        return h != nullptr;
+    }
+};
+static hon6rt_api g_hon6;
+
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "base64.hpp"
@@ -1237,6 +1273,7 @@ private:
     // load the model and initialize llama_context
     // this may also be called to resume from sleeping state
     bool load_model(common_params & params) {
+        if (getenv("HON6_RT") && *getenv("HON6_RT")) params.load_mtp = true;   // hon6rt 生成要用 MTP 层出草稿
         load_progress_data load_progress_text  (this, "text_model");
         load_progress_data load_progress_mmproj(this, "mmproj_model");
         load_progress_data load_progress_spec  (this, "spec_model");
@@ -2132,6 +2169,83 @@ private:
 
         SLT_INF(slot, "processing task, is_child = %d\n", slot.task->is_child());
         return true;
+    }
+
+    // hon6rt 接管：返回 true 表示这一路已结束（已发最终结果并释放）
+    bool hon6_burst(server_slot & slot) {
+        const auto & sp = slot.task->params.sampling;
+        static const int min_ctx = getenv("HON6_RT_CTX") ? atoi(getenv("HON6_RT_CTX")) : 0;
+        if (!getenv("HON6_RT") || slot.state != SLOT_STATE_GENERATING || !slot.has_next_token) return false;
+        // 只接管 temperature / top_k / top_p / min_p 这种采样；惩罚、DRY、XTC、mirostat、logit_bias、概率输出、思考预算都退回原路径。
+        // 工具调用用的懒语法（触发后才约束）不退回：工具 JSON 交给模型本身
+        if (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f || sp.dry_multiplier != 0.0f ||
+            sp.xtc_probability != 0.0f || sp.typ_p != 1.0f || sp.mirostat != 0 || sp.top_n_sigma > 0.0f || sp.n_probs > 0 ||
+            sp.dynatemp_range != 0.0f || sp.adaptive_target >= 0.0f || !sp.logit_bias.empty() || sp.reasoning_budget_tokens >= 0) {
+            static int nlog = 0;
+            if (nlog++ < 20) SLT_INF(slot, "hon6rt: 不接管（rep %.2f freq %.2f pres %.2f dry %.2f xtc %.2f typ %.2f miro %d nsig %.2f nprob %d dyn %.2f adapt %.2f bias %zu budget %d grammar %zu lazy %d）\n",
+                sp.penalty_repeat, sp.penalty_freq, sp.penalty_present, sp.dry_multiplier, sp.xtc_probability, sp.typ_p, sp.mirostat, sp.top_n_sigma,
+                sp.n_probs, sp.dynatemp_range, sp.adaptive_target, sp.logit_bias.size(), sp.reasoning_budget_tokens, sp.grammar.grammar.size(), (int) sp.grammar_lazy);
+            return false;
+        }
+        const llama_tokens toks = slot.prompt.tokens.get_text_tokens();
+        if ((int) toks.size() != slot.prompt.n_tokens()) return false;   // 有多模态占位，不接管
+        if (!g_hon6.ready(slot.ctx_tgt, std::max(slot.n_ctx, min_ctx))) return false;
+        const int64_t t0 = ggml_time_us();
+        if (g_hon6.import_(g_hon6.h, slot.ctx_tgt, slot.id, toks.data(), (int) toks.size()) != 0) return false;
+        if (ctx_dft && g_hon6.import_mtp) g_hon6.import_mtp(g_hon6.h, ctx_dft, slot.id, (int) toks.size());   // MTP 层 KV 来自 llama.cpp 的 MTP 草稿上下文
+        const int64_t t1 = ggml_time_us();
+        const llama_token first = slot.sampled;
+        // 有语法（工具调用）时：每个 token 先查是否合法，不合法就停下交回 llama.cpp 按语法生成（这个 token 不交出）
+        struct ud_t { server_context_impl * self; server_slot * slot; std::vector<llama_token> gen; bool stopped = false, gstop = false; } ud{this, &slot, {}, false, false};
+        auto cb = [](int32_t tok, void * p) -> bool {
+            auto & u = *(ud_t *) p;
+            server_slot & sl = *u.slot;
+            if (!common_sampler_token_ok(sl.smpl.get(), tok)) { u.gstop = true; return false; }
+            common_sampler_accept(sl.smpl.get(), tok, true);
+            sl.stats.n_gen += 1;
+            sl.stats.update_gen_last();
+            completion_token_output r;
+            r.tok = tok;
+            const bool special = u.self->params_base.special ||
+                sl.task->params.sampling.preserved_tokens.find(tok) != sl.task->params.sampling.preserved_tokens.end();
+            r.text_to_send = common_token_to_piece(sl.ctx_tgt, tok, special);
+            r.prob = 1.0f;
+            u.gen.push_back(tok);
+            if (!u.self->process_token(r, sl)) { u.stopped = true; return false; }
+            return true;
+        };
+        hon6rt_sampling hs{ sp.temp, sp.top_k, sp.top_p, sp.min_p, (uint64_t) sp.seed == LLAMA_DEFAULT_SEED ? 0 : (uint64_t) sp.seed };
+        int steps = 0, acc = 0;
+        g_hon6.gen(g_hon6.h, first, &hs, cb, &ud, &steps, &acc);
+        const int64_t t2 = ggml_time_us();
+        // 补读：first 与除最后一个外的新 token 进 llama.cpp 的缓存（最后一个按原逻辑是「已采样、未读入」）
+        std::vector<llama_token> sync;
+        sync.push_back(first);
+        for (size_t i = 0; i + 1 < ud.gen.size(); ++i) sync.push_back(ud.gen[i]);
+        if (ud.gen.empty()) sync.clear();
+        const int n_batch = llama_n_batch(slot.ctx_tgt);
+        llama_batch b = llama_batch_init(n_batch, 0, 1);
+        for (size_t i0 = 0; i0 < sync.size(); i0 += n_batch) {
+            b.n_tokens = 0;
+            for (size_t i = i0; i < std::min(sync.size(), i0 + n_batch); ++i) {
+                const int j = b.n_tokens++;
+                b.token[j] = sync[i]; b.pos[j] = slot.prompt.tokens.pos_next(); b.n_seq_id[j] = 1; b.seq_id[j][0] = slot.id; b.logits[j] = false;
+                slot.prompt.tokens.push_back(sync[i]);
+            }
+            if (llama_decode(slot.ctx_tgt, b) != 0) { LOG_ERR("hon6rt: 补读失败\n"); break; }
+        }
+        llama_batch_free(b);
+        const int64_t t3 = ggml_time_us();
+        SLT_INF(slot, "hon6rt: 迁移 %.1f ms，生成 %zu 个 %.1f ms（%.1f tok/s，%d 步，接受 %d），补读 %zu 个 %.1f ms%s\\n",
+                (t1 - t0) / 1e3, ud.gen.size(), (t2 - t1) / 1e3, ud.gen.size() / std::max(1e-6, (t2 - t1) / 1e6), steps, acc, sync.size(), (t3 - t2) / 1e3,
+                ud.gstop ? "，语法不符交回 llama.cpp" : "");
+        if (ud.stopped || !slot.has_next_token) {
+            slot.print_timings();
+            send_final_response(slot);
+            slot.release();
+            return true;
+        }
+        return false;
     }
 
     bool process_token(completion_token_output & result, server_slot & slot) {
@@ -3627,6 +3741,13 @@ private:
             llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
         }
 
+        // hon6rt：单路时接管生成；读入阶段让 llama.cpp 把每个位置给 MTP 的残差写到设备缓冲，交给 hon6t 填 MTP 层的 KV
+        const bool hon6_on = getenv("HON6_RT") && params_base.n_parallel == 1 && ctx_dft == nullptr && g_hon6.ready(ctx_tgt, std::max(slots[0].n_ctx, getenv("HON6_RT_CTX") ? atoi(getenv("HON6_RT_CTX")) : 0));
+        if (hon6_on && !g_hon6.nextn_on) {
+            llama_set_embeddings_nextn(ctx_tgt, true, false);
+            g_hon6.nextn_on = llama_set_embeddings_nextn_dev(ctx_tgt, true);
+            LOG_INF("hon6rt: h_nextn 设备导出 %s\n", g_hon6.nextn_on ? "已开" : "不可用");
+        }
         int32_t off_next = 0;
         int32_t n_batch = llama_n_batch(ctx_tgt);
         for (int32_t off = 0; off < batch.size(); off = off_next) {
@@ -3655,6 +3776,36 @@ private:
                 SRV_ERR("decode() failed: %s\n", e.what());
                 abort_all_slots("decode() failed: " + std::string(e.what()));
                 break; // stop any further processing
+            }
+
+            if (hon6_on && g_hon6.nextn_on) {
+                // 本批里属于提示词的连续行：行 r 的残差 → MTP 在位置 pos+1（token 取任务提示词的下一个）
+                server_slot & sl = slots[0];
+                if (getenv("HON6_VERBOSE")) {
+                    int np_ = 0, ns_ = 0, nn_ = 0;
+                    for (int r = 0; r < n_tokens; ++r) { const auto & tk = batch.tokens[off + r]; np_ += tk.is_prompt; ns_ += tk.id_slot == sl.id; nn_ += tk.token == LLAMA_TOKEN_NULL; }
+                    LOG_INF("hon6rt: 批 off=%d n=%d 提示词 %d 本槽 %d 空 token %d，task %s\n", off, n_tokens, np_, ns_, nn_, sl.task ? "有" : "无");
+                }
+                if (sl.task) {
+                    const llama_tokens all = sl.task->tokens.get_text_tokens();
+                    // 只给提示词最后 HON6_MTP_TAIL 个位置填 MTP（0 = 全部）：填 MTP 要按 16 个一块跑，长提示词会拖慢读入
+                    static const int mtp_tail = getenv("HON6_MTP_TAIL") ? atoi(getenv("HON6_MTP_TAIL")) : 0;
+                    const llama_pos pmin = mtp_tail > 0 ? (llama_pos) all.size() - 1 - mtp_tail : 0;
+                    int r = 0;
+                    while (r < n_tokens) {
+                        const auto & tk = batch.tokens[off + r];
+                        if (!tk.is_prompt || tk.id_slot != sl.id || tk.token == LLAMA_TOKEN_NULL || tk.pos[0] < pmin) { ++r; continue; }
+                        int r1 = r; std::vector<int32_t> nx;
+                        while (r1 < n_tokens && batch.tokens[off + r1].is_prompt && batch.tokens[off + r1].id_slot == sl.id &&
+                               batch.tokens[off + r1].pos[0] == tk.pos[0] + (r1 - r)) {
+                            const llama_pos pnext = batch.tokens[off + r1].pos[0] + 1;
+                            nx.push_back(pnext < (llama_pos) all.size() ? all[pnext] : -1);
+                            ++r1;
+                        }
+                        g_hon6.fill(g_hon6.h, ctx_tgt, r, tk.pos[0], r1 - r, nx.data());
+                        r = r1;
+                    }
+                }
             }
 
             try {
@@ -4891,6 +5042,10 @@ private:
             }
 
             slot.print_timings_tg();
+
+            if (hon6_burst(slot)) {
+                return;
+            }
         });
 
         // speculative decoding - main model sample and accept

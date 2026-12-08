@@ -78,6 +78,7 @@
 #include "ggml-cuda/hon6-sparse-attn.cuh"
 #include "ggml-cuda/hon6-gq.h"
 #include "ggml-cuda/hon6-moe.h"
+#include "ggml-cuda/hon6-moe40.h"
 #include "ggml-cuda/top-k-mask.cuh"
 #include "ggml.h"
 
@@ -3035,7 +3036,19 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_HON6_NORM_SIGGATE:
             ggml_cuda_hon6_norm_siggate(ctx, dst);
             break;
+        case GGML_OP_HON6_GDN40: {
+            const ggml_tensor * conv = dst->src[0], * ba = dst->src[1], * z = dst->src[4], * nw = dst->src[5], * st0 = dst->src[6];
+            const int kh = ggml_get_op_params_i32(dst, 0), vh = ggml_get_op_params_i32(dst, 1);
+            const float eps = ggml_get_op_params_f32(dst, 2);
+            const int64_t d = nw->ne[0], T = ggml_nelements(conv) / (2 * kh * d + vh * d);
+            float * out = (float *) dst->data, * state = out + vh * d * T;
+            CUDA_CHECK(cudaMemcpyAsync(state, st0->data, ggml_nbytes(st0), cudaMemcpyDeviceToDevice, ctx.stream()));
+            const bool ok = hon6_gdn40_run((const float *) conv->data, (const float *) ba->data, (const float *) dst->src[2]->data,
+                (const float *) dst->src[3]->data, (const float *) z->data, z->nb[1] / 4, (const float *) nw->data, state, out, T, kh, vh, eps, ctx.stream());
+            GGML_ASSERT(ok && "hon6_gdn40 失败");
+        } break;
         case GGML_OP_HON6_MOE_DOWN: {
+            if (hon6_moe40_down_op(ctx, dst)) break;
             if (hon6_i8_moe_down(ctx, dst)) break;
             const ggml_tensor * x = dst->src[0], * ids = dst->src[1], * w = dst->src[2];
             ggml_cuda_pool_alloc<float> x32(ctx.pool());
@@ -3065,6 +3078,13 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             if (!gu_h16 && hon6_i8_moe_gu(ctx, dst)) break;
             const ggml_tensor * x = dst->src[0], * ids = dst->src[1], * g = dst->src[2], * u = dst->src[3];
             const int64_t T = ids->ne[1], U = ids->ne[0], E = g->ne[2], H = g->ne[0], F = g->ne[1];
+            static const bool m40 = !getenv("HON6_MOE40") || atoi(getenv("HON6_MOE40")) != 0;   // 12-06 默认开：4K +3%、32K +2.5%
+            if (m40 && gu_h16) {   // gufo v0.40 路由 gate/up（输出 f16，下游 down 直读）
+                ggml_cuda_pool_alloc<char> s40(ctx.pool(), hon6_moe40_scratch(T, U, E, H, F));
+                const int64_t sx40 = T > 1 ? (x->ne[1] == T ? x->nb[1] : x->nb[2]) / 4 : H;
+                if (hon6_moe40_gu(g->type, g->data, u->data, (const float *) x->data, sx40, (const int32_t *) ids->data, ids->nb[1] / 4,
+                                  (half *) dst->data, T, U, E, H, F, s40.get(), ctx.stream())) break;
+            }
             ggml_cuda_pool_alloc<char> scr(ctx.pool(), hon6_moe_gu_scratch(T, U, E, H, F));
             const int64_t sx = T > 1 ? (x->ne[1] == T ? x->nb[1] : x->nb[2]) / 4 : H;
             const bool ok = hon6_moe_gu(g->type, g->data, u->data, (const float *) x->data, sx, (const int32_t *) ids->data, ids->nb[1] / 4,
@@ -3936,7 +3956,9 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     ggml_cuda_stream_context & stream_context = cuda_ctx->stream_context();
     stream_context.reset();
 
-    if (!use_cuda_graph) {
+    // hon6：读入不走 HIP 图时也按分支开多流（HON6_CONC=1，参考 gufo 共享专家旁路流）
+    static const bool hon6_conc = getenv("HON6_CONC") && atoi(getenv("HON6_CONC")) != 0;
+    if (!use_cuda_graph && !hon6_conc) {
         return;
     }
 
@@ -4970,6 +4992,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_hon6_sparse_attn_supported(op);
         case GGML_OP_HON6_DWCONV:
             return true;
+        case GGML_OP_HON6_GDN40:
+            return op->src[5]->ne[0] == 128 && ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[6]) &&
+                   op->src[1]->nb[1] == (size_t) 2 * ggml_get_op_params_i32(op, 1) * 4;
         case GGML_OP_HON6_NORM_SIGGATE:
             return op->src[0]->ne[0] == 128 && op->src[0]->ne[3] == 1 && op->src[0]->nb[0] == 4 && op->src[2]->nb[0] == 4 &&
                    op->src[0]->nb[1] % 16 == 0 && op->src[2]->nb[1] % 16 == 0 && op->src[0]->nb[2] % 16 == 0 && op->src[2]->nb[2] % 16 == 0 &&
@@ -4977,7 +5002,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_HON6_HC_POST_NORM:
             return op->src[1]->ne[0] % 4 == 0 && op->src[1]->ne[0] <= 4096 && op->src[1]->nb[0] == 4 && op->src[0]->nb[0] == 4 && ggml_is_contiguous(op->src[3]);
         case GGML_OP_HON6_MOE_DOWN:
-            return op->src[2]->type == GGML_TYPE_Q6_K && op->src[2]->ne[0] % 256 == 0 && op->src[2]->ne[2] <= 1024 && op->src[1]->nb[0] == 4 &&
+            return (op->src[2]->type == GGML_TYPE_Q6_K ||
+                    ((op->src[2]->type == GGML_TYPE_Q5_K || op->src[2]->type == GGML_TYPE_Q8_0) && op->src[1]->ne[1] >= 512)) &&
+                   op->src[2]->ne[0] % 256 == 0 && op->src[2]->ne[2] <= 1024 && op->src[1]->nb[0] == 4 &&
                    op->src[2]->buffer && !ggml_backend_buffer_is_host(op->src[2]->buffer);
         case GGML_OP_HON6_MOE_GU:
             return (op->src[2]->type == GGML_TYPE_Q4_K || op->src[2]->type == GGML_TYPE_Q5_K) && op->src[2]->ne[0] % 256 == 0 &&

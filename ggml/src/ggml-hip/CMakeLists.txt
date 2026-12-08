@@ -64,7 +64,9 @@ file(GLOB   GGML_SOURCES_ROCM "../ggml-cuda/*.cu")
 # hon6：gufo（MIT）的路由专家内核
 list(APPEND GGML_SOURCES_ROCM ../ggml-cuda/vendor/gufo/src/models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp
                               ../ggml-cuda/vendor/gufo/src/models/qwen38_flash_next/kernels/rocm/w8a8_wave64.hip
-                              ../ggml-cuda/vendor/gufo/src/core/quant/ggml_dequant.cpp)
+                              ../ggml-cuda/vendor/gufo/src/core/quant/ggml_dequant.cpp
+                              ../ggml-cuda/vendor/gufo40/src/models/qwen4_35b_a3b/kernels/rocm/kernels.hip.cpp
+                              ../ggml-cuda/vendor/gufo40/src/models/qwen4_35b_a3b/kernels/rocm/w8a8_wave64.hip)
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmq*.cu")
 list(APPEND GGML_SOURCES_ROCM ${SRCS})
 file(GLOB   SRCS "../ggml-cuda/template-instances/mmf*.cu")
@@ -140,6 +142,13 @@ foreach(f ${HON6_GUFO_DIR}/src/models/qwen38_flash_next/kernels/rocm/kernels.hip
 endforeach()
 set_property(SOURCE ${HON6_GUFO_DIR}/src/models/qwen38_flash_next/kernels/rocm/w8a8_wave64.hip APPEND PROPERTY COMPILE_OPTIONS
     -std=c++20 -mwavefrontsize64 -DENGINE_ENABLE_HIP -I${HON6_GUFO_DIR} -w)
+# hon6：gufo v0.40 千问4 内核（vendor/gufo40）
+set(HON6_GUFO40_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/vendor/gufo40)
+foreach(f ${HON6_GUFO40_DIR}/src/models/qwen4_35b_a3b/kernels/rocm/kernels.hip.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/hon6-moe40.cu)
+    set_property(SOURCE ${f} APPEND PROPERTY COMPILE_OPTIONS -std=c++20 -DENGINE_ENABLE_HIP -I${HON6_GUFO40_DIR} -I${HON6_GUFO40_DIR}/include -w)
+endforeach()
+set_property(SOURCE ${HON6_GUFO40_DIR}/src/models/qwen4_35b_a3b/kernels/rocm/w8a8_wave64.hip APPEND PROPERTY COMPILE_OPTIONS
+    -std=c++20 -mwavefrontsize64 -DENGINE_ENABLE_HIP -I${HON6_GUFO40_DIR} -I${HON6_GUFO40_DIR}/include -w)
 # hon6：gufo 量化 GEMM 只能 wave64 编译
 set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/hon6-gq.cu APPEND PROPERTY COMPILE_OPTIONS
     -std=c++20 -mwavefrontsize64 -DENGINE_ENABLE_HIP -I${CMAKE_CURRENT_SOURCE_DIR}/../ggml-cuda/vendor/gufo)

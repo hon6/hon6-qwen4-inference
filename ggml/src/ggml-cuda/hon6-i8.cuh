@@ -27,3 +27,11 @@ void hon6_i8_aq_commit(int slot, const void * key, int64_t N, int64_t K, int64_t
 bool hon6_moe_out_h16(const ggml_tensor * gu);
 bool hon6_moe_in_h16(const ggml_tensor * down);
 void hon6_moe_h16_to_f32(ggml_backend_cuda_context & ctx, const void * src, float * dst, int64_t n);
+
+// gufo v0.40 路由 down（HON6_MOE40=1）；不适用时返回 false
+bool hon6_moe40_down_op(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+// MoE 收尾融合：原样输出的 f16 专家行（[T][8][H]）、路由权重 [T][8]、共享专家 sh [T][H] 与门 sg [T]
+struct hon6_moe_raw_t { const void * dst; const half * yh; const float * w; const float * sh; const float * sg; int T, H; };
+const hon6_moe_raw_t * hon6_moe_raw_find(const void * dst);
+void hon6_moe_raw_clear();

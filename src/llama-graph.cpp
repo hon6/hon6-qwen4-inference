@@ -2773,7 +2773,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
         ggml_tensor * experts;
         static const bool hon6_md = !getenv("HON6_MOE_DOWN") || atoi(getenv("HON6_MOE_DOWN")) != 0;
-        if (hon6_md && hon6_fused && !down_exps_b && !amax_src1.scale_s && down_exps->type == GGML_TYPE_Q6_K &&
+        // Q5_K/Q8_0 的 down（如 Q4_K_XL 前 16 层）：读入批（≥512 token）走 gufo v0.40 路由 down，兜底 int8 路径也支持
+        const bool hon6_md_type = down_exps->type == GGML_TYPE_Q6_K ||
+            ((down_exps->type == GGML_TYPE_Q5_K || down_exps->type == GGML_TYPE_Q8_0) && cur->ne[2] >= 512);
+        if (hon6_md && hon6_fused && !down_exps_b && !amax_src1.scale_s && hon6_md_type &&
             down_exps->buffer && !ggml_backend_buffer_is_host(down_exps->buffer) && ggml_is_contiguous(cur)) {
             // hon6：down 也走 gufo 量化 GEMM 的路由模式
             experts = ggml_hon6_moe_down(ctx0, cur, ids, down_exps);
