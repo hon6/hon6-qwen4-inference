@@ -234,13 +234,13 @@ Sampling runs on GPU (temperature, top_k, top_p, min_p), verified per-position. 
 ```bash
 cmake --build build -j --target llama-server hon6rt
 HON6_RT=$PWD/build/bin/libhon6rt.so HON6_MTP_TAIL=256 \
-./build/bin/llama-server -m q4-dense4.gguf -ngl 99 -c 131072 --parallel 1 -fa on --jinja \
+./build/bin/llama-server -m q4-dense4.gguf -ngl 99 -c 262144 --parallel 2 --no-kv-unified -fa on --jinja \
   -ctk f16 -ctv f16 -b 8192 -ub 8192 -ot per_layer_token_embd.weight=CPU --port 8093
 ```
 
 | Parameter | Description |
 |---|---|
-| `--parallel 1` | Single-stream only (hon6t limitation) |
+| `--parallel N --no-kv-unified` | Multi-slot (2–4 streams); `-c` is the total across slots, each slot has its own context |
 | `HON6_RT=libhon6rt.so` | Path to speculative decoding library |
 | `HON6_MTP_TAIL=256` | Only compute MTP KV for last 256 positions, prefill returns to ~3000 tok/s |
 
@@ -261,9 +261,30 @@ claude
 
 Tool calling: llama-server enforces strict syntax for tool calls; hon6t checks syntax before yielding each token, proceeds if valid, falls back to llama.cpp if invalid.
 
+### Multi-slot (2026-12-08)
+
+When several streams generate at once, the tokens each stream needs to verify this step are packed into one batch, so **the weights are read once** (`forward_multi` / `hon6_decode_multi`). KV and DeltaNet state stay per stream. Up to 16 rows per step; draft length per stream follows its live acceptance rate.
+
+- New sampling kernel (histogram + candidate set, `k_sample_k`): sampling time at 4 streams drops to ~1/6, bit-identical to the old kernel (`HON6_SAMP_OLD=1` switches back)
+- When one stream finishes it returns immediately; the remaining streams are re-synced together in one llama_batch
+- A newly arriving request preempts generation, gets prefilled by llama.cpp, then joins the batch
+
+Total throughput (tok/s, 512 tokens per stream, same machine and model):
+
+| Scenario | stock llama.cpp | hon6 |
+|---|---|---|
+| 1 stream code / prose / sampled | 52 / 53 / 53 | 156 / 93 / 89 |
+| 2 streams | 83 / 82 / 79 | 156 / 127 / 100 |
+| 4 streams | 120 / 150 / 124 | 163 / 156 / 132 |
+
+At 4 streams a step is ~8 rows and ~40 ms, close to the bandwidth limit, so the gap narrows.
+
+### Q8_0
+
+Generation kernels support Q8_0 experts, dense layers and token embeddings (`k_embed_q80`). Same-machine comparison, Q8_0 (55.9G) vs Q4 (44.4G): Q4 decodes 34–44% faster, prefills 28–34% faster and uses 11G less VRAM; six lm-evaluation-harness tasks plus our 33-task agent suite score the same within noise.
+
 ### Limitations
 
-- Single-stream execution, no concurrent requests
 - Article generation ~84 tok/s (sampled): prose has nothing to copy from, and the 2nd chained MTP draft is accepted only ~40% of the time; going further needs a trained multi-token draft head like halogen's
 
 ## Known Limitations

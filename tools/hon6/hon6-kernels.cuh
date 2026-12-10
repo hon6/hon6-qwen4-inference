@@ -35,6 +35,16 @@ __global__ void k_embed_q4K(const uint8_t * __restrict__ tab, int64_t row_bytes,
     }
 }
 
+// q8_0 一行反量化（词嵌入）：每 32 个一块 = d(f16) + 32 个 int8
+__global__ void k_embed_q80(const uint8_t * __restrict__ tab, int64_t row_bytes, const int32_t * __restrict__ tok, int n, float * __restrict__ out, int n_copy) {
+    const uint8_t * row = tab + (int64_t) tok[blockIdx.x] * row_bytes;
+    for (int e = threadIdx.x; e < n; e += blockDim.x) {
+        const uint8_t * blk = row + (e / 32) * 34;
+        const float v = h2f(*(const uint16_t *) blk) * (float) (int8_t) blk[2 + e % 32];
+        for (int c = 0; c < n_copy; ++c) out[((int64_t) blockIdx.x * n_copy + c) * n + e] = v;
+    }
+}
+
 // iq4_nl 一行反量化（词嵌入）：每 32 个一块 = d(f16) + 16B 半字节，低半字节是前 16 个
 __global__ void k_embed_iq4nl(const uint8_t * __restrict__ tab, int64_t row_bytes, const int32_t * __restrict__ tok, int n, float * __restrict__ out, int n_copy) {
     const int8_t kv[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};

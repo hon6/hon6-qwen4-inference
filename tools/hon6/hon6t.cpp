@@ -51,16 +51,8 @@ __device__ float blk_max(float v, float * sh) {
     float t = -INFINITY; for (int i = 0; i < (int) (blockDim.x >> 5); ++i) t = fmaxf(t, sh[i]);
     return t;
 }
-__global__ void __launch_bounds__(1024) k_sample(const float * __restrict__ logits, int V, int ld, float temp, int top_k, float top_p, float min_p,
-        const float * __restrict__ u, int32_t * __restrict__ out) {
-    // 与 llama.cpp 默认采样链一致：top_k → top_p → min_p 都按原始 logit（温度 1）筛，最后才按温度抽样
-    __shared__ float sh[32];
-    __shared__ float pre[1024];
-    const float * L = logits + (size_t) blockIdx.x * ld;
+__device__ void sample_row_scan(const float * __restrict__ L, int V, float m, float temp, int top_k, float top_p, float min_p, float uu, int32_t * out, float * sh, float * pre) {
     const int n = blockDim.x, tid = threadIdx.x;
-    float m = -INFINITY;
-    for (int i = tid; i < V; i += n) m = fmaxf(m, L[i]);
-    m = blk_max(m, sh);
     auto count = [&](float tau) { float c = 0.f; for (int i = tid; i < V; i += n) c += L[i] >= tau ? 1.f : 0.f; return blk_sum(c, sh); };
     auto mass = [&](float tau) { float s = 0.f; for (int i = tid; i < V; i += n) { const float l = L[i]; if (l >= tau) s += __expf(l - m); } return blk_sum(s, sh); };
     float thr = -INFINITY;
@@ -83,13 +75,94 @@ __global__ void __launch_bounds__(1024) k_sample(const float * __restrict__ logi
     pre[tid] = s;
     __syncthreads();
     for (int o = 1; o < n; o <<= 1) { const float v = tid >= o ? pre[tid - o] : 0.f; __syncthreads(); pre[tid] += v; __syncthreads(); }
-    const float Z = pre[n - 1], x = u[blockIdx.x] * Z;
+    const float Z = pre[n - 1], x = uu * Z;
     const float before = tid ? pre[tid - 1] : 0.f;
     if (x >= before && (x < pre[tid] || tid == n - 1) && s > 0.f) {
         float acc = before; int pick = -1;
         for (int i = c0; i < c1; ++i) { const float l = L[i]; if (l >= thr) { acc += __expf((l - m) * it); pick = i; if (acc > x) break; } }
-        out[blockIdx.x] = pick;
+        *out = pick;
     }
+}
+// 旧版：每行 60 多遍全词表扫描（二分 top_k / top_p 阈值）
+__global__ void __launch_bounds__(1024) k_sample(const float * __restrict__ logits, int V, int ld, float temp, int top_k, float top_p, float min_p,
+        const float * __restrict__ u, int32_t * __restrict__ out) {
+    // 与 llama.cpp 默认采样链一致：top_k → top_p → min_p 都按原始 logit（温度 1）筛，最后才按温度抽样
+    __shared__ float sh[32];
+    __shared__ float pre[1024];
+    const float * L = logits + (size_t) blockIdx.x * ld;
+    float m = -INFINITY;
+    for (int i = threadIdx.x; i < V; i += blockDim.x) m = fmaxf(m, L[i]);
+    m = blk_max(m, sh);
+    sample_row_scan(L, V, m, temp, top_k, top_p, min_p, u[blockIdx.x], out + blockIdx.x, sh, pre);
+}
+// 新版（top_k ≤ 1024）：一遍直方图定出 top_k 所在的桶，一遍把候选收进共享内存，之后只在候选里算
+// 全词表只扫 3 遍；候选超过 SAMP_CAP（极端并列）时退回旧版
+#define SAMP_CAP 2048
+__global__ void __launch_bounds__(1024) k_sample_k(const float * __restrict__ logits, int V, int ld, float temp, int top_k, float top_p, float min_p,
+        const float * __restrict__ u, int32_t * __restrict__ out) {
+    __shared__ float sh[32];
+    __shared__ float pre[1024];
+    __shared__ unsigned hist[1024];
+    __shared__ float cv[SAMP_CAP];
+    __shared__ int ci[SAMP_CAP];
+    __shared__ float cm[SAMP_CAP];
+    __shared__ int s_cnt, s_bin, s_over;
+    const float * L = logits + (size_t) blockIdx.x * ld;
+    const int n = blockDim.x, tid = threadIdx.x;
+    float m = -INFINITY;
+    for (int i = tid; i < V; i += n) m = fmaxf(m, L[i]);
+    m = blk_max(m, sh);
+    hist[tid] = 0;
+    if (tid == 0) s_cnt = 0;
+    __syncthreads();
+    // 桶宽 1/16：d = m - l ∈ [0, 64)
+    for (int i = tid; i < V; i += n) { const float d = m - L[i]; if (d < 64.f) atomicAdd(&hist[min(1023, (int) (d * 16.f))], 1u); }
+    __syncthreads();
+    if (tid == 0) {
+        unsigned c = 0; int B = 1023;
+        for (int b = 0; b < 1024; ++b) { c += hist[b]; if (c >= (unsigned) top_k) { B = b; break; } }
+        s_bin = B; s_over = c > SAMP_CAP;
+    }
+    __syncthreads();
+    if (s_over) { sample_row_scan(L, V, m, temp, top_k, top_p, min_p, u[blockIdx.x], out + blockIdx.x, sh, pre); return; }
+    const int B = s_bin;
+    for (int i = tid; i < V; i += n) { const float d = m - L[i]; if (d < 64.f && min(1023, (int) (d * 16.f)) <= B) { const int k = atomicAdd(&s_cnt, 1); cv[k] = L[i]; ci[k] = i; } }
+    __syncthreads();
+    const int N = s_cnt;
+    // top_k 阈值 = 第 k 大的值（并列全保留）：名次 < k 的候选里取最小
+    float tk = INFINITY;
+    for (int t = tid; t < N; t += n) { const float v = cv[t]; int r = 0; for (int j = 0; j < N; ++j) r += cv[j] > v; if (r < top_k) tk = fminf(tk, v); }
+    float thr = -blk_max(-tk, sh);
+    if (top_p < 1.f) {   // 按温度 1 的概率质量：最大的 τ 使 ≥τ 的质量 ≥ top_p·Z
+        float z = 0.f;
+        for (int t = tid; t < N; t += n) { const float v = cv[t]; if (v >= thr) z += __expf(v - m); }
+        const float want = top_p * blk_sum(z, sh);
+        float best = -INFINITY;
+        for (int t = tid; t < N; t += n) {
+            const float v = cv[t]; if (v < thr) continue;
+            float ms = 0.f; for (int j = 0; j < N; ++j) { const float w = cv[j]; if (w >= v) ms += __expf(w - m); }
+            if (ms >= want) best = fmaxf(best, v);
+        }
+        thr = fmaxf(thr, blk_max(best, sh));
+    }
+    if (min_p > 0.f) thr = fmaxf(thr, m + logf(min_p));
+    const float it = 1.f / temp;
+    for (int t = tid; t < N; t += n) cm[t] = cv[t] >= thr ? __expf((cv[t] - m) * it) : 0.f;
+    __syncthreads();
+    // 按词表下标顺序累加（与旧版一致、可复现）：每个候选算出下标比它小的权重和
+    float z = 0.f; for (int t = tid; t < N; t += n) z += cm[t];
+    const float x = u[blockIdx.x] * blk_sum(z, sh);
+    int hit = -1, last = -1;
+    for (int t = tid; t < N; t += n) {
+        if (cm[t] <= 0.f) continue;
+        const int id = ci[t]; float before = 0.f; bool is_last = true;
+        for (int j = 0; j < N; ++j) { if (ci[j] < id) before += cm[j]; else if (ci[j] > id && cm[j] > 0.f) is_last = false; }
+        if (x >= before && x < before + cm[t]) hit = id;
+        if (is_last) last = id;
+    }
+    if (last >= 0) out[blockIdx.x] = last;   // 兜底：x 落在浮点误差的缝里时取最后一个
+    __syncthreads();
+    if (hit >= 0) out[blockIdx.x] = hit;
 }
 // 连猜：取本次 MTP 的 argmax（子词表下标→原 id）记为第 k 个草稿，并作为下一次的输入 token，位置接在上次末位之后
 __global__ void k_chain_take(const int32_t * am, const int32_t * subids, int32_t * chain, int k, int32_t * tok, int32_t * pos, int t_prev) {
@@ -241,6 +314,8 @@ struct Hon6T {
     int pos = 0;             // 已提交的 token 数
     float * apart = nullptr; float2 * apml = nullptr; unsigned * acnt = nullptr;   // 生成注意力分段结果
     float * R = nullptr;     // 当前前向作用的残差（res 或 res_m）
+    struct Grp { int seq, r0, T; };
+    std::vector<Grp> grps;   // 多路前向：每一路占的行段；空 = 单路（当前这一路占全部 T 行）
 
     explicit Hon6T(const llama_model & model, int ctx) : m(model), hp(model.hparams), n_ctx(ctx) {
         CK(hipStreamCreateWithFlags(&st, hipStreamNonBlocking));
@@ -271,7 +346,7 @@ struct Hon6T {
                 (L.ffn_down_shexp && L.ffn_down_shexp->type != GGML_TYPE_Q4_K)) dense4 = false;
         }
         if (!dense4) { gu8 = false; ds_ok = false; }
-        if (m.tok_embd->type != GGML_TYPE_Q4_K && m.tok_embd->type != GGML_TYPE_IQ4_NL) { fprintf(stderr, "hon6t：词嵌入格式 %s 不支持\n", ggml_type_name(m.tok_embd->type)); exit(1); }
+        if (m.tok_embd->type != GGML_TYPE_Q4_K && m.tok_embd->type != GGML_TYPE_IQ4_NL && m.tok_embd->type != GGML_TYPE_Q8_0) { fprintf(stderr, "hon6t：词嵌入格式 %s 不支持\n", ggml_type_name(m.tok_embd->type)); exit(1); }
         const bool has_mtp = (int) m.layers.size() > il_mtp && m.layers[il_mtp].nextn.eh_proj != nullptr;
         fprintf(stderr, "hon6t：%d 层 + MTP %s，上下文 %d\n", n_layer, has_mtp ? "有" : "无", n_ctx);
         if (!has_mtp) il_mtp = -1;
@@ -512,25 +587,31 @@ struct Hon6T {
         const int nz = ssm_d * ssm_nv, qs = conv_ch + nz;
         mv_group(T, {seg(L.wqkv_z, qs, qkvz, qs), seg(L.ssm_beta_alpha_cat, 2 * ssm_nv, ba, 2 * ssm_nv)}, mixed, mixed16, NE);
         if (pf_next >= 0) prefetch(pf_next);
+        const int ng = grps.empty() ? 1 : (int) grps.size();
+        for (int gi = 0; gi < ng; ++gi) {
+        int r0 = 0, Tg = T;
+        if (!grps.empty()) { use_seq(grps[gi].seq); r0 = grps[gi].r0; Tg = grps[gi].T; }
         GdnT a{};
-        a.qkvz = qkvz; a.qs = qs; a.ba = ba; a.bs = 2 * ssm_nv;
+        a.qkvz = qkvz + (size_t) r0 * qs; a.qs = qs; a.ba = ba + (size_t) r0 * 2 * ssm_nv; a.bs = 2 * ssm_nv;
         a.conv_w = (const float *) L.ssm_conv1d->data;
         for (int s = 0; s <= TMAX; ++s) { a.conv_base[s] = conv[il][s]; a.s_base[s] = ssm[il][s]; }
         a.slot = d_slot;
         a.dt_bias = (const float *) L.ssm_dt->data; a.ssm_a = (const float *) L.ssm_a->data; a.norm_w = (const float *) L.ssm_norm->data;
-        a.out = gdn_out; a.out16 = gdn16;
-        a.n_k = ssm_nk; a.n_v = ssm_nv; a.conv_ch = conv_ch; a.T = T; a.eps = eps;
+        a.out = gdn_out + (size_t) r0 * nz; a.out16 = gdn16 + (size_t) r0 * nz;
+        a.n_k = ssm_nk; a.n_v = ssm_nv; a.conv_ch = conv_ch; a.T = Tg; a.eps = eps;
         a.S = ssm[il][0]; a.pend = gdn_pend[il];
         p_flush();
         static const int gdn_nr = getenv("HON6_GDN_NR") ? atoi(getenv("HON6_GDN_NR")) : 4;
         if (gdn_lazy) k4_gdn<<<ssm_nv, 512, 0, st>>>(a);
         else if (gdn_nr == 8) k8_gdn<8><<<ssm_nv, 1024, 0, st>>>(a);
         else k3_gdn<<<ssm_nv, 512, 0, st>>>(a);
+        }
         mv_group(T, {seg(L.ssm_out, NE, nullptr, 0, EPI_HCPOST)}, gdn_out, gdn16, nz);
     }
 
     // p0：第一个 token 的位置
-    void layer_attn(int T, int il) {
+    void layer_attn(int T_all, int il) {
+        const int T = T_all;
         const auto & L = m.layers[il];
         const int qd = n_head * head_dim, kvd = n_head_kv * head_dim, iqd = idx_heads * idx_dim;
         mv_group(T, {seg(L.wq, 2 * qd, qfull, 2 * qd), seg(L.wk, kvd, kv_k, kvd), seg(L.wv, kvd, kv_v, kvd),
@@ -540,6 +621,15 @@ struct Hon6T {
         const int64_t sstr = n_ctx / kpool + 1;
         p_flush();
         if (attn7) {
+        const int ng = grps.empty() ? 1 : (int) grps.size();
+        for (int gi = 0; gi < ng; ++gi) {
+            int r0 = 0, T = T_all;
+            if (!grps.empty()) { use_seq(grps[gi].seq); r0 = grps[gi].r0; T = grps[gi].T; }
+            const int32_t * d_pos = this->d_pos + r0;
+            float * qfull = this->qfull + (size_t) r0 * 2 * qd, * qn = this->qn + (size_t) r0 * qd, * kv_k = this->kv_k + (size_t) r0 * kvd, * kn = this->kn + (size_t) r0 * kvd;
+            float * kv_v = this->kv_v + (size_t) r0 * kvd, * iq = this->iq + (size_t) r0 * iqd, * iqn = this->iqn + (size_t) r0 * iqd, * ikraw = this->ikraw + (size_t) r0 * idx_dim;
+            float * score = this->score + (size_t) r0 * sstr; int32_t * sel = this->sel + (size_t) r0 * top_pool;
+            float * attn_o = this->attn_o + (size_t) r0 * qd; _Float16 * attn16 = this->attn16 + (size_t) r0 * qd;
             AttnB ab{qfull, (const float *) L.attn_q_norm->data, qn, kv_k, (const float *) L.attn_k_norm->data, kn, kc[il], kv_v, vc[il],
                      iq, (const float *) L.index_q_norm->data, iqn, ikraw, idx_raw[il], idx_pool[il], (const float *) L.index_k_norm->data, d_pos,
                      n_head, n_head_kv, head_dim, n_rot, idx_heads, idx_dim, kpool, rope_base, eps};
@@ -559,15 +649,16 @@ struct Hon6T {
                 const int nseg = std::min(K8_MAXSEG, (top_pool * kpool + kpool + K8_SEG - 1) / K8_SEG);
                 static const bool as2 = !getenv("HON6_AS1");
                 static const bool afu = getenv("HON6_AFU") && atoi(getenv("HON6_AFU"));   // 融合合并：实测略慢，默认关
-                if (afu) { k8_attn_fused<<<dim3(nseg, n_head_kv, T), 256, 0, st>>>(qn, kc[il], vc[il], sel, top_pool, kpool, d_pos, apart, apml, n_head, n_head_kv, 1.f / sqrtf((float) head_dim),
+                if (afu) { k8_attn_fused<<<dim3(nseg, n_head_kv, T), 256, 0, st>>>(qn, kc[il], vc[il], sel, top_pool, kpool, d_pos, apart + (size_t) r0 * n_head * nseg * head_dim, apml + (size_t) r0 * n_head * nseg, n_head, n_head_kv, 1.f / sqrtf((float) head_dim),
                                  acnt, qfull, attn_o, attn16); }
-                else if (as2) k8_attn_seg2<<<dim3(nseg, n_head_kv, T), 256, 0, st>>>(qn, kc[il], vc[il], sel, top_pool, kpool, d_pos, apart, apml, n_head, n_head_kv, 1.f / sqrtf((float) head_dim));
-                else k8_attn_seg<<<dim3(nseg, n_head_kv, T), 256, 0, st>>>(qn, kc[il], vc[il], sel, top_pool, kpool, d_pos, apart, apml, n_head, n_head_kv, 1.f / sqrtf((float) head_dim));
-                if (!afu) k8_attn_merge<<<dim3(n_head, T), 256, 0, st>>>(apart, apml, nseg, qfull, attn_o, attn16, n_head);
+                else if (as2) k8_attn_seg2<<<dim3(nseg, n_head_kv, T), 256, 0, st>>>(qn, kc[il], vc[il], sel, top_pool, kpool, d_pos, apart + (size_t) r0 * n_head * nseg * head_dim, apml + (size_t) r0 * n_head * nseg, n_head, n_head_kv, 1.f / sqrtf((float) head_dim));
+                else k8_attn_seg<<<dim3(nseg, n_head_kv, T), 256, 0, st>>>(qn, kc[il], vc[il], sel, top_pool, kpool, d_pos, apart + (size_t) r0 * n_head * nseg * head_dim, apml + (size_t) r0 * n_head * nseg, n_head, n_head_kv, 1.f / sqrtf((float) head_dim));
+                if (!afu) k8_attn_merge<<<dim3(n_head, T), 256, 0, st>>>(apart + (size_t) r0 * n_head * nseg * head_dim, apml + (size_t) r0 * n_head * nseg, nseg, qfull, attn_o, attn16, n_head);
             } else {
             k7_topk<<<T, 256, 0, st>>>(score, sstr, d_pos, kpool, top_pool, sel);
             k7_attn<<<dim3(n_head, T), head_dim, 0, st>>>(qn, kc[il], vc[il], sel, top_pool, kpool, d_pos, qfull, attn_o, attn16, n_head, n_head_kv, head_dim, 1.f / sqrtf((float) head_dim));
             }
+        }
         } else {
         for (int t = 0; t < T; ++t) {
             const int32_t * dp = d_pos + t;
@@ -680,7 +771,7 @@ struct Hon6T {
         CK(hipStreamWaitEvent(st, e, 0));
     }
     // ---------- PLE ----------
-    void ple_rows(const int32_t * toks, int T) {
+    void ple_rows(const int32_t * toks, int T, int r0 = 0) {
         const int n_gram = hp.ple_ngram_size, per = hp.ple_heads_per_ngram, pd = hp.ple_head_dim * hp.ple_n_heads;
         const int64_t eos = hp.ple_eos_token_id;
         const ggml_tensor * tab = m.per_layer_tok_embd;
@@ -709,22 +800,26 @@ struct Hon6T {
             }
         }
         if (m.per_layer_tok_embd_s) for (int i = 0; i < T * pd; ++i) h_emb[i] *= m.per_layer_tok_embd_scale;
-        memcpy(pin_emb, h_emb.data(), (size_t) T * pd * 4);
-        CK(hipMemcpyAsync(ple_emb, pin_emb, (size_t) T * pd * 4, hipMemcpyHostToDevice, st));
+        memcpy(pin_emb + (size_t) r0 * pd, h_emb.data(), (size_t) T * pd * 4);
+        CK(hipMemcpyAsync(ple_emb + (size_t) r0 * pd, pin_emb + (size_t) r0 * pd, (size_t) T * pd * 4, hipMemcpyHostToDevice, st));
     }
     void ple_apply(int T, int il) {
         p_flush();
         const auto & L = m.layers[il];
         const int pd = hp.ple_head_dim * hp.ple_n_heads;
         const int hist = (hp.ple_conv_kernel - 1) * hp.ple_ngram_size;
-        CK(hipMemcpyAsync(ple_hist_bak, ple_hist, (size_t) hist * HD * 4, hipMemcpyDeviceToDevice, st));
         static const bool ple_b = !getenv("HON6_PLE_B") || atoi(getenv("HON6_PLE_B"));   // key/value 对 T 个 token 一次算（逐 token 会重读权重 T 次）
         const bool batch = ple_b && T > 1 && pd % 256 == 0;
         if (batch) {
             k_f32_to_f16<<<(T * pd + 255) / 256, 256, 0, st>>>(ple_emb, ple_emb16, (int64_t) T * pd);
             mv_group(T, {seg(L.ple_key, HD, ple_keyT, HD), seg(L.ple_value, NE, ple_valT, NE)}, ple_emb, ple_emb16, pd);
         }
-        for (int t = 0; t < T; ++t) {
+        const int ng = grps.empty() ? 1 : (int) grps.size();
+        for (int gi = 0; gi < ng; ++gi) {
+        int g0 = 0, g1 = T;
+        if (!grps.empty()) { use_seq(grps[gi].seq); g0 = grps[gi].r0; g1 = g0 + grps[gi].T; }
+        CK(hipMemcpyAsync(ple_hist_bak, ple_hist, (size_t) hist * HD * 4, hipMemcpyDeviceToDevice, st));
+        for (int t = g0; t < g1; ++t) {
             float * rt = R + (size_t) t * HD;
             float * pk = ple_key, * pv = ple_val;
             if (batch) { pk = ple_keyT + (size_t) t * HD; pv = ple_valT + (size_t) t * NE; }
@@ -739,21 +834,23 @@ struct Hon6T {
             ple_conv_kernel<<<(HD + 255) / 256, 256, 0, st>>>(ple_norm + (size_t) t * HD, ple_hist, (const __half *) L.ple_conv1d->data, ple_conv, HD, hist, hp.ple_ngram_size, hp.ple_conv_kernel);
             k_add2<<<(HD + 255) / 256, 256, 0, st>>>(rt, ple_gated, ple_conv, HD);
         }
+        }
     }
     // 只接受了前 n 个：把 PLE 卷积历史退回去重放
-    void ple_rollback(int n) {
+    void ple_rollback(int n, int r0 = 0) {
         const auto & L = m.layers[ple_layer];
         const int hist = (hp.ple_conv_kernel - 1) * hp.ple_ngram_size;
         CK(hipMemcpyAsync(ple_hist, ple_hist_bak, (size_t) hist * HD * 4, hipMemcpyDeviceToDevice, st));
         for (int t = 0; t < n; ++t)
-            ple_conv_kernel<<<(HD + 255) / 256, 256, 0, st>>>(ple_norm + (size_t) t * HD, ple_hist, (const __half *) L.ple_conv1d->data, nullptr, HD, hist, hp.ple_ngram_size, hp.ple_conv_kernel);
+            ple_conv_kernel<<<(HD + 255) / 256, 256, 0, st>>>(ple_norm + (size_t) (r0 + t) * HD, ple_hist, (const __half *) L.ple_conv1d->data, nullptr, HD, hist, hp.ple_ngram_size, hp.ple_conv_kernel);
     }
 
     // ---------- HIP 图：同一个 key 的内核序列固定，录一次反复用 ----------
-    std::map<int, hipGraphExec_t> graphs;
+    std::map<int64_t, hipGraphExec_t> graphs;
     bool use_graph = !getenv("HON6_NOGRAPH");
-    template <typename F> void run(int key, F body) {
+    template <typename F> void run(int64_t key, F body) {
         if (!use_graph) { body(); p_flush(); return; }
+        if (key < (1LL << 40)) key += (int64_t) cur_ms * 10000000;   // 多路前向的编号自带各路的路号   // 图里记的是缓冲地址：每一路的 MTP 缓存不同，分开录
         auto it = graphs.find(key);
         if (it == graphs.end()) {
             hipGraph_t g;
@@ -790,6 +887,7 @@ struct Hon6T {
             R = res; ev_i = 0;
             if (il_mtp < 0) prefetch(0);
             if (m.tok_embd->type == GGML_TYPE_IQ4_NL) k_embed_iq4nl<<<T, 256, 0, st>>>((const uint8_t *) m.tok_embd->data, rb(m.tok_embd), d_tok, NE, res, hc);
+            else if (m.tok_embd->type == GGML_TYPE_Q8_0) k_embed_q80<<<T, 256, 0, st>>>((const uint8_t *) m.tok_embd->data, rb(m.tok_embd), d_tok, NE, res, hc);
             else k_embed_q4K<<<T, 256, 0, st>>>((const uint8_t *) m.tok_embd->data, rb(m.tok_embd), d_tok, NE, res, hc);
             for (int il = 0; il < n_layer; ++il) {
                 const auto & L = m.layers[il];
@@ -826,13 +924,63 @@ struct Hon6T {
         for (int t = 0; t < T; ++t) h_arg[t] = pin_arg[t];
         if (fuse_mtp) for (int t = 0; t < T; ++t) mtp_arg[t] = sub_out ? sub_ids[pin_arg[16 + t]] : pin_arg[16 + t];
     }
+    // ---------- 多路前向：ns 路各自的 Ts[k] 个 token 拼成一批（总行数 ≤ TMAX），读权重的部分一起算，注意力 / DeltaNet / PLE 按路分开 ----------
+    int32_t * pin_sl = nullptr;
+    void forward_multi(int ns, const int * sid, const int32_t * const * toks, const int * Ts, int32_t * h_arg) {
+        if (!pin_sl) CK(hipHostMalloc(&pin_sl, 64 * 4));
+        grps.clear(); int Tt = 0; int64_t key = 1;
+        for (int k = 0; k < ns; ++k) {
+            use_seq(sid[k]);
+            for (int t = 0; t < Ts[k]; ++t) { pin_tok[Tt + t] = toks[k][t]; pin_pos[Tt + t] = pos + t; }
+            pin_sl[2 * k] = slot; pin_sl[2 * k + 1] = npend;
+            CK(hipMemcpyAsync(d_slot, pin_sl + 2 * k, 8, hipMemcpyHostToDevice, st));
+            if (ple_layer >= 0) ple_rows(toks[k], Ts[k], Tt);
+            grps.push_back({sid[k], Tt, Ts[k]});
+            key = key * 128 + sid[k] * 17 + Ts[k];
+            Tt += Ts[k];
+        }
+        key |= 1LL << 50;
+        CK(hipMemcpyAsync(d_tok, pin_tok, Tt * 4, hipMemcpyHostToDevice, st));
+        CK(hipMemcpyAsync(d_pos, pin_pos, Tt * 4, hipMemcpyHostToDevice, st));
+        const int T = Tt;
+        run(key, [&] {
+            R = res; ev_i = 0;
+            if (il_mtp < 0) prefetch(0);
+            if (m.tok_embd->type == GGML_TYPE_IQ4_NL) k_embed_iq4nl<<<T, 256, 0, st>>>((const uint8_t *) m.tok_embd->data, rb(m.tok_embd), d_tok, NE, res, hc);
+            else if (m.tok_embd->type == GGML_TYPE_Q8_0) k_embed_q80<<<T, 256, 0, st>>>((const uint8_t *) m.tok_embd->data, rb(m.tok_embd), d_tok, NE, res, hc);
+            else k_embed_q4K<<<T, 256, 0, st>>>((const uint8_t *) m.tok_embd->data, rb(m.tok_embd), d_tok, NE, res, hc);
+            for (int il = 0; il < n_layer; ++il) {
+                const auto & L = m.layers[il];
+                pf_next = il + 1 < n_layer ? il + 1 : (il_mtp >= 0 ? il_mtp : -1);
+                if (il == ple_layer) ple_apply(T, il);
+                hc_mix(T, L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_up, true);
+                if (hp.is_recr(il)) layer_linear(T, il); else layer_attn(T, il);
+                hc_mix(T, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_up, true);
+                layer_ffn(T, il);
+            }
+            pf_next = -1;
+            hc_mix(T, m.hc_head_norm, m.hc_head_down, m.hc_head_up, false);
+            p_flush();
+            k3_amax_reset<<<1, 32, 0, st>>>(d_amax, T);
+            mv_group(T, {seg(m.output, n_vocab, logits, n_vocab, EPI_ARGMAX)}, mixed, mixed16, NE);
+            p_flush();
+            k3_amax_read<<<1, 32, 0, st>>>(d_amax, d_argmax, T);
+            join_prefetch();
+        });
+        grps.clear();
+        CK(hipMemcpyAsync(pin_arg, d_argmax, T * 4, hipMemcpyDeviceToHost, st));
+        CK(hipStreamSynchronize(st));
+        for (int t = 0; t < T; ++t) h_arg[t] = pin_arg[t];
+    }
     // 服务模式：对本次前向的 T 行 logits 采样（u 为每行的均匀随机数）
     float * d_u = nullptr; int32_t * d_samp = nullptr; float * pin_u = nullptr; int32_t * pin_samp = nullptr;
-    void sample(int T, float temp, int top_k, float top_p, float min_p, const float * u, int32_t * outv) {
+    void sample(int T, float temp, int top_k, float top_p, float min_p, const float * u, int32_t * outv, int r0 = 0) {
         if (!d_u) { d_u = dalloc<float>(TMAX); d_samp = dalloc<int32_t>(TMAX); CK(hipHostMalloc(&pin_u, 64 * 4)); CK(hipHostMalloc(&pin_samp, 64 * 4)); }
         for (int t = 0; t < T; ++t) pin_u[t] = u[t];
         CK(hipMemcpyAsync(d_u, pin_u, T * 4, hipMemcpyHostToDevice, st));
-        k_sample<<<T, 1024, 0, st>>>(logits, n_vocab, n_vocab, temp, top_k, top_p, min_p, d_u, d_samp);
+        static const bool old_samp = getenv("HON6_SAMP_OLD") && atoi(getenv("HON6_SAMP_OLD"));
+        if (!old_samp && top_k > 0 && top_k <= 1024) k_sample_k<<<T, 1024, 0, st>>>(logits + (size_t) r0 * n_vocab, n_vocab, n_vocab, temp, top_k, top_p, min_p, d_u, d_samp);
+        else k_sample<<<T, 1024, 0, st>>>(logits + (size_t) r0 * n_vocab, n_vocab, n_vocab, temp, top_k, top_p, min_p, d_u, d_samp);
         CK(hipMemcpyAsync(pin_samp, d_samp, T * 4, hipMemcpyDeviceToHost, st));
         CK(hipStreamSynchronize(st));
         for (int t = 0; t < T; ++t) outv[t] = pin_samp[t];
@@ -999,11 +1147,62 @@ struct Hon6T {
         CK(hipStreamSynchronize(st));
         h_last_pos = pos0 + n - 1;
     }
+    // 多路服务：每一路一份完整状态（注意力 KV / 索引器 / DeltaNet / 卷积 / PLE 历史 / MTP / 已提交 token），切换路时整体交换（都是指针和 vector，交换不拷数据）
+    struct SeqSt {
+        bool init = false;
+        std::vector<__half *> kc, vc; std::vector<float *> idx_raw, idx_pool; std::vector<_Float16 *> idx_pool16;
+        std::vector<std::array<float *, TMAX + 1>> ssm, conv; std::vector<float *> gdn_pend;
+        int npend = 0, slot = 0, pos = 0; std::vector<int32_t> hist_tok;
+        float * ple_hist = nullptr, * ple_hist_bak = nullptr, * h_last = nullptr; int h_last_pos = -1;
+        int32_t * d_slot = nullptr;
+    };
+    std::vector<SeqSt> seqs; int cur_ms = 0;
+    void swap_st(SeqSt & o) {
+        std::swap(kc, o.kc); std::swap(vc, o.vc); std::swap(idx_raw, o.idx_raw); std::swap(idx_pool, o.idx_pool); std::swap(idx_pool16, o.idx_pool16);
+        std::swap(ssm, o.ssm); std::swap(conv, o.conv); std::swap(gdn_pend, o.gdn_pend);
+        std::swap(npend, o.npend); std::swap(slot, o.slot); std::swap(pos, o.pos); std::swap(hist_tok, o.hist_tok);
+        std::swap(ple_hist, o.ple_hist); std::swap(ple_hist_bak, o.ple_hist_bak); std::swap(h_last, o.h_last); std::swap(h_last_pos, o.h_last_pos);
+        std::swap(d_slot, o.d_slot);
+    }
+    // 给当前（空的）成员分配一路新状态，尺寸同构造函数
+    void alloc_state() {
+        const int nl = n_layer + 1;
+        ssm.assign(nl, {}); conv.assign(nl, {}); gdn_pend.assign(nl, nullptr);
+        kc.assign(nl, nullptr); vc.assign(nl, nullptr); idx_raw.assign(nl, nullptr); idx_pool.assign(nl, nullptr); idx_pool16.assign(nl, nullptr);
+        for (int il = 0; il < nl; ++il) {
+            for (int s = 0; s <= TMAX; ++s) { ssm[il][s] = nullptr; conv[il][s] = nullptr; }
+            if (il < n_layer && hp.is_recr(il)) {
+                for (int s = 0; s <= TMAX; ++s) { ssm[il][s] = (s == 0 || !gdn_lazy) ? dalloc<float>((size_t) ssm_nv * ssm_d * ssm_d) : nullptr; conv[il][s] = dalloc<float>((size_t) 3 * conv_ch); }
+                gdn_pend[il] = dalloc<float>((size_t) TMAX * ssm_nv * 257);
+            } else if (il < n_layer || il_mtp >= 0) {
+                kc[il] = dalloc<__half>((size_t) n_ctx * n_head_kv * head_dim);
+                vc[il] = dalloc<__half>((size_t) n_ctx * n_head_kv * head_dim);
+                idx_raw[il] = dalloc<float>((size_t) n_ctx * idx_dim);
+                idx_pool[il] = dalloc<float>((size_t) (n_ctx / kpool + 1) * idx_dim);
+                idx_pool16[il] = dalloc<_Float16>((size_t) (n_ctx / kpool + 1) * idx_dim);
+            }
+        }
+        if (ple_layer >= 0) {
+            const int hist = (hp.ple_conv_kernel - 1) * hp.ple_ngram_size;
+            ple_hist = dalloc<float>((size_t) hist * HD); ple_hist_bak = dalloc<float>((size_t) hist * HD);
+        }
+        d_slot = dalloc<int32_t>(2);
+        npend = 0; slot = 0; pos = 0; hist_tok.clear(); h_last = nullptr; h_last_pos = -1;
+    }
+    void use_seq(int s) {
+        if (s < 0 || s == cur_ms) return;
+        if ((int) seqs.size() <= std::max(s, cur_ms)) seqs.resize(std::max(s, cur_ms) + 1);
+        swap_st(seqs[cur_ms]); seqs[cur_ms].init = true;   // 当前这路停到 seqs[]，成员换成 seqs[cur_ms] 原来的空壳
+        if (seqs[s].init) { swap_st(seqs[s]); seqs[s].init = false; }
+        else alloc_state();
+        cur_ms = s;
+    }
+    void use_mtp_slot(int s) { use_seq(s); }
     // 提交前 n 个 token（n ≤ 本次前向的 T）
-    void commit(const int32_t * toks, int n, int T) {
+    void commit(const int32_t * toks, int n, int T, int r0 = 0) {
         slot = (slot + n) % (TMAX + 1);
         npend = n;
-        if (ple_layer >= 0 && n < T) ple_rollback(n);
+        if (ple_layer >= 0 && n < T) ple_rollback(n, r0);
         hist_tok.insert(hist_tok.end(), toks, toks + n);
         pos += n;
     }
@@ -1015,6 +1214,7 @@ struct Hon6T {
         const auto & L = m.layers[il];
         pf_next = 0;
         if (m.tok_embd->type == GGML_TYPE_IQ4_NL) k_embed_iq4nl<<<T, 256, 0, st>>>((const uint8_t *) m.tok_embd->data, rb(m.tok_embd), d_tok, NE, emb, 1);
+            else if (m.tok_embd->type == GGML_TYPE_Q8_0) k_embed_q80<<<T, 256, 0, st>>>((const uint8_t *) m.tok_embd->data, rb(m.tok_embd), d_tok, NE, emb, 1);
         else k_embed_q4K<<<T, 256, 0, st>>>((const uint8_t *) m.tok_embd->data, rb(m.tok_embd), d_tok, NE, emb, 1);
         p_flush();
         k3_mtp_in<<<T, 256, 0, st>>>(emb, h, (const float *) L.nextn.enorm->data, (const float *) L.nextn.hnorm->data, eh16, eps);
@@ -1160,6 +1360,128 @@ static LoopStats hon6_decode_loop(Hon6T & h, int32_t next, bool has_res, const G
     return S;
 }
 
+// ---------- 多路生成：几路各自猜词 + MTP，拼成一批一起验证 ----------
+// cb(tok, k) 返回 1 继续、0 这一路停、-1 全部停
+struct MSeq {
+    int sid = 0; int32_t next = 0; GenOpts o; std::mt19937_64 rng; int32_t draft[TMAX] = {0}; int nd = 0, pld_g = 0, cur_b = 0;
+    double bk_prop[9][TMAX] = {}, bk_acc[9][TMAX] = {}; bool done = false; int steps = 0, acc = 0, n_out = 0;
+};
+template <typename CB>
+static void hon6_decode_multi(Hon6T & h, std::vector<MSeq> & Q, CB cb) {
+    const bool has_mtp = h.il_mtp >= 0;
+    std::uniform_real_distribution<float> U(0.f, 1.f);
+    const double st_ms[TMAX + 1] = {0, 13.7, 16.8, 20.0, 23.7, 27.0, 30.3, 33.6, 36.9, 40.0, 43.0, 46.0, 49.0, 52.0, 55.0, 58.0, 61.0};
+    const int pld_min = 4, pld_max = 8;
+    auto pld = [&](MSeq & q, int32_t nxt, int32_t * d) -> int {
+        const auto & H = h.hist_tok; const int L = (int) H.size() + 1;
+        auto at = [&](int i) { return i == L - 1 ? nxt : H[i]; };
+        for (int g = std::min(pld_max, L - 1); g >= pld_min; --g)
+            for (int i = L - 1 - g; i >= 0; --i) {
+                bool ok = true;
+                for (int j = 0; j < g && ok; ++j) ok = at(i + j) == at(L - g + j);
+                if (!ok) continue;
+                int k = 0; while (k < TMAX - 1 && i + g + k < L) { d[k] = at(i + g + k); ++k; }
+                if (k > 0) { q.pld_g = g; return k; }
+            }
+        return 0;
+    };
+    auto prior = [&](int b) { return b == 0 ? 0.7 : (b % 2 == 1 ? 0.97 : 0.35); };
+    auto choose = [&](MSeq & q, int b, int kmax, int & kbest) {
+        double best = 1.0 / st_ms[1], e = 1.0, pr = 1.0; kbest = 0;
+        for (int k = 1; k <= kmax; ++k) { pr *= (q.bk_acc[b][k - 1] + prior(b)) / (q.bk_prop[b][k - 1] + 1.0); e += pr; const double v = e / st_ms[k + 1]; if (v > best) { best = v; kbest = k; } }
+        return best;
+    };
+    auto plan = [&](MSeq & q) {   // 需先 use_seq(q.sid)
+        q.cur_b = 0;
+        int32_t pd[TMAX]; const int k = pld(q, q.next, pd);
+        int km = 0, kp = 0; double vm = -1, vp = -1;
+        if (q.nd > 0) vm = choose(q, 0, q.nd, km);
+        int bp = 0;
+        if (k > 0) { bp = std::max(1, std::min(1 + 2 * (std::min(q.pld_g, 5) - pld_min > 3 ? 3 : std::min(q.pld_g, 5) - pld_min) + (q.nd > 0 && pd[0] == q.draft[0] ? 0 : 1), 7)); vp = choose(q, bp, k, kp); }
+        if (vp > vm && kp > 0) { for (int j = 0; j < kp; ++j) q.draft[j] = pd[j]; q.nd = kp; q.cur_b = bp; }
+        else q.nd = q.nd > 0 ? km : 0;
+    };
+    for (auto & q : Q) {
+        h.use_seq(q.sid);
+        q.rng.seed(q.o.seed ? q.o.seed : std::random_device{}());
+        q.nd = 0;
+        if (has_mtp && h.h_last && h.h_last_pos == h.pos - 1) {
+            CK(hipMemcpyAsync(h.res, h.h_last, (size_t) HD * 4, hipMemcpyDeviceToDevice, h.st));
+            q.draft[0] = h.mtp(h.res, &q.next, 1, h.pos); q.nd = 1;
+        }
+        plan(q);
+    }
+    for (;;) {
+        std::vector<int> act;
+        for (int k = 0; k < (int) Q.size(); ++k) {
+            if (Q[k].done) continue;
+            h.use_seq(Q[k].sid);
+            if (h.pos + 2 + Q[k].nd >= h.n_ctx - 1) { Q[k].done = true; continue; }
+            act.push_back(k);
+        }
+        if (act.empty()) break;
+        // 总行数不超过 TMAX：从草稿最长的那路往下砍
+        for (;;) {
+            int tot = 0, big = -1; for (int k : act) { tot += 1 + Q[k].nd; if (big < 0 || Q[k].nd > Q[big].nd) big = k; }
+            if (tot <= TMAX) break;
+            Q[big].nd--;
+        }
+        int sid[8], Ts[8], r0[8]; int32_t in[8][TMAX]; const int32_t * tp[8]; int ns = 0, Tt = 0;
+        for (int k : act) {
+            in[ns][0] = Q[k].next; for (int j = 0; j < Q[k].nd; ++j) in[ns][1 + j] = Q[k].draft[j];
+            sid[ns] = Q[k].sid; Ts[ns] = 1 + Q[k].nd; r0[ns] = Tt; tp[ns] = in[ns]; Tt += Ts[ns]; ++ns;
+        }
+        int32_t arg[TMAX], y[TMAX];
+        auto q0 = std::chrono::high_resolution_clock::now();
+        h.forward_multi(ns, sid, tp, Ts, arg);
+        auto q1 = std::chrono::high_resolution_clock::now();
+        bool stop_all = false;
+        // 先把各路都采完（之后的 MTP 会覆盖 logits）
+        bool same = true;   // 各路采样参数相同就一次采完（少一次同步）
+        for (int i = 0; i < ns; ++i) { const auto & o0 = Q[act[0]].o, & o1 = Q[act[i]].o;
+            same &= o1.temp > 0.f && o1.temp == o0.temp && o1.top_k == o0.top_k && o1.top_p == o0.top_p && o1.min_p == o0.min_p; }
+        if (same) {
+            float u[TMAX]; for (int i = 0; i < ns; ++i) for (int t = 0; t < Ts[i]; ++t) u[r0[i] + t] = U(Q[act[i]].rng);
+            const auto & o = Q[act[0]].o; h.sample(Tt, o.temp, o.top_k, o.top_p, o.min_p, u, y, 0);
+        } else
+        for (int i = 0; i < ns; ++i) {
+            MSeq & q = Q[act[i]];
+            const int T = Ts[i];
+            if (q.o.temp > 0.f) { float u[TMAX]; for (int t = 0; t < T; ++t) u[t] = U(q.rng); h.sample(T, q.o.temp, q.o.top_k, q.o.top_p, q.o.min_p, u, y + r0[i], r0[i]); }
+            else for (int t = 0; t < T; ++t) y[r0[i] + t] = arg[r0[i] + t];
+        }
+        auto q2 = std::chrono::high_resolution_clock::now();
+        double t_mtp = 0;
+        for (int i = 0; i < ns; ++i) {
+            MSeq & q = Q[act[i]];
+            const int T = Ts[i];
+            const int32_t * yy = y + r0[i];
+            int a = 0; while (a < q.nd && q.draft[a] == yy[a]) ++a;
+            for (int j = 0; j < q.nd && j <= a; ++j) { q.bk_prop[q.cur_b][j] += 1; if (j < a) q.bk_acc[q.cur_b][j] += 1; }
+            h.use_seq(q.sid);
+            const int p0 = h.pos;
+            h.commit(in[i], a + 1, T, r0[i]);
+            q.acc += a; ++q.steps;
+            int rc = 1;
+            for (int k = 0; k <= a && rc == 1; ++k) { rc = cb(yy[k], act[i]); if (rc >= 0) ++q.n_out; }
+            if (rc < 0) { stop_all = true; q.done = true; continue; }
+            if (rc == 0) { q.done = true; continue; }
+            q.next = yy[a];
+            q.nd = 0;
+            auto m0 = std::chrono::high_resolution_clock::now();
+            if (has_mtp) { int32_t nt[TMAX]; for (int k = 0; k <= a; ++k) nt[k] = yy[k]; q.draft[0] = h.mtp(h.res + (size_t) r0[i] * HD, nt, a + 1, p0 + 1); q.nd = 1; }
+            t_mtp += std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - m0).count();
+            plan(q);
+        }
+        auto q3 = std::chrono::high_resolution_clock::now();
+        static double a_f = 0, a_s = 0, a_m = 0, a_all = 0, a_rows = 0; static int a_n = 0;
+        a_f += std::chrono::duration<double, std::milli>(q1 - q0).count(); a_s += std::chrono::duration<double, std::milli>(q2 - q1).count();
+        a_m += t_mtp; a_all += std::chrono::duration<double, std::milli>(q3 - q0).count(); a_rows += Tt; ++a_n;
+        if (getenv("HON6_MSTAT") && a_n % 200 == 0) { fprintf(stderr, "hon6t 多路：平均每步 %.1f 行，前向 %.2f ms、采样 %.2f、MTP %.2f、合计 %.2f ms\n", a_rows / a_n, a_f / a_n, a_s / a_n, a_m / a_n, a_all / a_n); a_f = a_s = a_m = a_all = a_rows = 0; a_n = 0; }
+        if (stop_all) break;
+    }
+}
+
 static GenResult hon6_generate(Hon6T & h, const llama_vocab * vocab, const std::vector<int32_t> & toks, const GenOpts & o) {
     GenResult R; R.n_prompt = (int) toks.size();
     const int n = (int) toks.size(), TP = TMAX;
@@ -1223,6 +1545,20 @@ void hon6rt_mtp_fill(void * hp, llama_context * lctx, int row0, int pos0, int n,
     if (!t || !t->data) { static int w = 0; if (w++ < 3) fprintf(stderr, "hon6rt：h_nextn 设备缓冲为空（t=%p）\n", (void *) t); return; }
     ((Hon6T *) hp)->mtp_fill((const float *) t->data + (size_t) row0 * t->ne[0], pos0, n, nexttok);
 }
+// 多路生成：n 路（seqs 为路号，已各自 import），firsts 为各路已交出的第一个 token；cb(tok, k, ud) 返回 1 继续 / 0 这路停 / -1 全停
+int hon6rt_generate_multi(void * hp, int n, const int * seqs, const int32_t * firsts, const hon6rt_sampling * s, int (*cb)(int32_t, int, void *), void * ud, int * steps, int * accepted) {
+    Hon6T & h = *(Hon6T *) hp;
+    std::vector<MSeq> Q(n);
+    for (int k = 0; k < n; ++k) {
+        Q[k].sid = seqs[k]; Q[k].next = firsts[k];
+        Q[k].o.temp = s[k].temp; Q[k].o.top_k = s[k].top_k; Q[k].o.top_p = s[k].top_p; Q[k].o.min_p = s[k].min_p; Q[k].o.seed = s[k].seed;
+    }
+    hon6_decode_multi(h, Q, [&](int32_t t, int k) { return cb(t, k, ud); });
+    int tot = 0;
+    for (int k = 0; k < n; ++k) { if (steps) steps[k] = Q[k].steps; if (accepted) accepted[k] = Q[k].acc; tot += Q[k].n_out; }
+    return tot;
+}
+void hon6rt_mtp_slot(void * h, int s) { ((Hon6T *) h)->use_mtp_slot(s); }
 int hon6rt_import_mtp(void * h, llama_context * dctx, int seq, int n) { return ((Hon6T *) h)->import_mtp(dctx, seq, n); }
 void hon6rt_free(void * h) { delete (Hon6T *) h; }
 }
@@ -1359,6 +1695,92 @@ int main(int argc, char ** argv) {
         return 0;
     }
     Hon6T h(*model, getenv("HON6_CTX") ? atoi(getenv("HON6_CTX")) : 8192);
+    if (getenv("HON6_MULTI_PPL")) {   // 多路前向验证：两段文本各读前 PRE 个，再逐步打分；单路逐路前向 vs 两路拼一批前向，PPL 应一致
+        const int nv = h.n_vocab, half = (int) toks.size() / 2, PRE = atoi(getenv("HON6_MULTI_PPL"));
+        std::vector<int32_t> S[2] = { std::vector<int32_t>(toks.begin(), toks.begin() + half), std::vector<int32_t>(toks.begin() + half, toks.begin() + 2 * half) };
+        if (getenv("HON6_MULTI_SAME")) S[1] = S[0];   // 两路同一段：拼批后两路逐位应相同
+        std::vector<float> lg((size_t) TMAX * nv);
+        auto lp = [&](const float * x, int tgt) { double mx = -1e30; for (int v = 0; v < nv; ++v) mx = std::max(mx, (double) x[v]); double se = 0; for (int v = 0; v < nv; ++v) se += exp(x[v] - mx); return -(x[tgt] - mx - log(se)); };
+        const int pat[] = {1, 3, 5, 2, 8, 4, 6, 1, 7, 2};   // 每步前向行数；只提交其中一部分（练回退）
+        if (getenv("HON6_REF_LLAMA")) {   // llama.cpp 参照
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx = 4096; cp.n_batch = 4096; cp.n_ubatch = getenv("HON6_REF_UB") ? atoi(getenv("HON6_REF_UB")) : 4096; cp.n_seq_max = 1;
+            cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED; cp.type_k = GGML_TYPE_F16; cp.type_v = GGML_TYPE_F16;
+            for (int q = 0; q < 2; ++q) {
+                llama_context * lc = llama_init_from_model(model, cp);
+                llama_batch b = llama_batch_init(half, 0, 1);
+                for (int i = 0; i < half - 1; ++i) { b.token[i] = S[q][i]; b.pos[i] = i; b.n_seq_id[i] = 1; b.seq_id[i][0] = 0; b.logits[i] = i >= PRE; }
+                b.n_tokens = half - 1;
+                if (llama_decode(lc, b)) { fprintf(stderr, "llama 读入失败\n"); return 1; }
+                double nl = 0; int cn = 0; FILE * fd = getenv("HON6_REF_DUMP") ? fopen((std::string(getenv("HON6_REF_DUMP")) + "_llama_" + char('A' + q)).c_str(), "w") : nullptr;
+                for (int i = PRE; i < half - 1; ++i) { const double v = lp(llama_get_logits_ith(lc, i), S[q][i + 1]); nl += v; ++cn; if (fd) fprintf(fd, "%d %.6f\n", i, v); }
+                if (fd) fclose(fd);
+                printf("llama.cpp 参照 %c 段 %d 个 PPL %.5f\n", 'A' + q, cn, exp(nl / cn));
+                llama_batch_free(b); llama_free(lc);
+            }
+        }
+        static const int RT = getenv("HON6_REF_T") ? atoi(getenv("HON6_REF_T")) : TMAX;
+        for (int q = 0; q < 2; ++q) {   // 参照：每路单独、每次 RT 个全部提交
+            h.use_seq(q); h.reset(); double nl = 0; int cn = 0;
+            FILE * fd = getenv("HON6_REF_DUMP") ? fopen((std::string(getenv("HON6_REF_DUMP")) + "_T" + std::to_string(RT) + "_" + char('A' + q)).c_str(), "w") : nullptr;
+            for (int i = 0; i < half - 1; i += RT) {
+                const int T = std::min(RT, half - 1 - i); int32_t a2[TMAX]; h.forward(&S[q][i], T, a2);
+                if (i + T > PRE) { CK(hipMemcpy(lg.data(), h.logits, (size_t) T * nv * 4, hipMemcpyDeviceToHost));
+                    for (int t = std::max(0, PRE - i); t < T; ++t) { const double v = lp(lg.data() + (size_t) t * nv, S[q][i + t + 1]); nl += v; ++cn; if (fd) fprintf(fd, "%d %.6f\n", i + t, v); } }
+                h.commit(&S[q][i], T, T);
+            }
+            if (fd) fclose(fd);
+            printf("参照 T=%d %c 段 %d 个 PPL %.5f\n", RT, 'A' + q, cn, exp(nl / cn));
+        }
+        if (getenv("HON6_REF_ONLY")) return 0;
+        const int mode_only = getenv("HON6_MULTI_MODE") ? atoi(getenv("HON6_MULTI_MODE")) : -1;
+        for (int mode = 0; mode < 2; ++mode) {
+            if (mode_only >= 0 && mode != mode_only) continue;
+            int cur[2]; double nll[2] = {0, 0}; int cnt[2] = {0, 0};
+            for (int q = 0; q < 2; ++q) {
+                h.use_seq(q); h.reset();
+                for (int i = 0; i < PRE; i += TMAX) { const int T = std::min(TMAX, PRE - i); int32_t a2[TMAX]; h.forward(&S[q][i], T, a2); h.commit(&S[q][i], T, T); }
+                cur[q] = PRE;
+            }
+            for (int step = 0; ; ++step) {
+                int Ts[2], r0[2], sid[2] = {0, 1}; const int32_t * tp[2];
+                bool any = false;
+                static const int qoff = getenv("HON6_MULTI_SAME") ? 0 : 3;
+                for (int q = 0; q < 2; ++q) { Ts[q] = std::min(pat[(step + qoff * q) % 10], half - 1 - cur[q]); any |= Ts[q] > 0; }
+                if (!any || Ts[0] <= 0 || Ts[1] <= 0) break;
+                int32_t arg[TMAX];
+                if (mode == 1) {
+                    for (int q = 0; q < 2; ++q) tp[q] = &S[q][cur[q]];
+                    h.forward_multi(2, sid, tp, Ts, arg);
+                    CK(hipMemcpy(lg.data(), h.logits, (size_t) (Ts[0] + Ts[1]) * nv * 4, hipMemcpyDeviceToHost));
+                    r0[0] = 0; r0[1] = Ts[0];
+                } else {
+                    for (int q = 0; q < 2; ++q) {
+                        h.use_seq(q); h.forward(&S[q][cur[q]], Ts[q], arg);
+                        CK(hipMemcpy(lg.data() + (size_t) (q ? Ts[0] : 0) * nv, h.logits, (size_t) Ts[q] * nv * 4, hipMemcpyDeviceToHost));
+                    }
+                    r0[0] = 0; r0[1] = Ts[0];
+                }
+                static int nsame = 0, ndiff = 0;
+                if (getenv("HON6_MULTI_SAME") && mode == 1 && Ts[0] == Ts[1]) {
+                    bool same = memcmp(lg.data(), lg.data() + (size_t) Ts[0] * nv, (size_t) Ts[0] * nv * 4) == 0;
+                    (same ? nsame : ndiff)++;
+                    if (!same && ndiff <= 3) { double md = 0; for (size_t z = 0; z < (size_t) Ts[0] * nv; ++z) md = std::max(md, (double) fabs(lg[z] - lg[z + (size_t) Ts[0] * nv])); printf("  第 %d 步两路 logits 不同，最大差 %.5f\n", step, md); }
+                }
+                if (getenv("HON6_MULTI_SAME") && mode == 1 && step % 50 == 49) printf("  到第 %d 步：同长步 %d 次逐位相同、%d 次不同\n", step, nsame, ndiff);
+                for (int q = 0; q < 2; ++q) {
+                    static const bool nopart = getenv("HON6_MULTI_FULL");
+                    const int c = nopart ? Ts[q] : std::max(1, (Ts[q] + 1) / 2 + (step % 2));   // 提交前 c 个
+                    const int cc = std::min(c, Ts[q]);
+                    for (int t = 0; t < cc; ++t) { nll[q] += lp(lg.data() + (size_t) (r0[q] + t) * nv, S[q][cur[q] + t + 1]); ++cnt[q]; }
+                    h.use_seq(q); h.commit(&S[q][cur[q]], cc, Ts[q], mode ? r0[q] : 0);
+                    cur[q] += cc;
+                }
+            }
+            printf("%s：A 段 %d 个 PPL %.5f，B 段 %d 个 PPL %.5f\n", mode ? "两路拼批" : "逐路单独", cnt[0], exp(nll[0] / cnt[0]), cnt[1], exp(nll[1] / cnt[1]));
+        }
+        return 0;
+    }
     if (getenv("HON6_XFER_TEST")) {   // 状态迁移验证：llama.cpp 读前 n-1 个，迁移，两边各算最后一个 token 的输出比较
         llama_context_params cp = llama_context_default_params();
         cp.n_ctx = h.n_ctx; cp.n_batch = 4096; cp.n_ubatch = 4096; cp.n_seq_max = 1;
@@ -1482,6 +1904,31 @@ int main(int argc, char ** argv) {
 
 
 
+    if (getenv("HON6_SAMP_TEST")) {   // 新旧采样内核对比：同一组 logits、同一批随机数，选中的词是否一致 + 耗时
+        int32_t in[TMAX], y[TMAX]; for (int i = 0; i < 8; ++i) in[i] = toks[std::min((int) toks.size() - 1, 10 + i * 37)];
+        h.forward(in, 8, y);
+        float * du; int32_t * da, * db; CK(hipMalloc(&du, 8 * 4)); CK(hipMalloc(&da, 8 * 4)); CK(hipMalloc(&db, 8 * 4));
+        std::mt19937 rg(1); std::uniform_real_distribution<float> U(0.f, 1.f);
+        struct Cf { float t; int k; float p, mp; } cfs[] = { {1.f, 40, 0.95f, 0.05f}, {0.7f, 20, 0.8f, 0.f}, {1.f, 1000, 1.f, 0.f}, {1.3f, 64, 0.9f, 0.01f} };
+        for (auto c : cfs) {
+            int same = 0, tot = 0; double ta = 0, tb = 0;
+            for (int r = 0; r < 300; ++r) {
+                float uu[8], A[8], Bv[8]; int32_t a8[8], b8[8]; (void) A; (void) Bv;
+                for (int t = 0; t < 8; ++t) uu[t] = U(rg);
+                CK(hipMemcpy(du, uu, 32, hipMemcpyHostToDevice));
+                auto t0 = std::chrono::high_resolution_clock::now();
+                k_sample<<<8, 1024, 0, h.st>>>(h.logits, h.n_vocab, h.n_vocab, c.t, c.k, c.p, c.mp, du, da); CK(hipStreamSynchronize(h.st));
+                auto t1 = std::chrono::high_resolution_clock::now();
+                k_sample_k<<<8, 1024, 0, h.st>>>(h.logits, h.n_vocab, h.n_vocab, c.t, c.k, c.p, c.mp, du, db); CK(hipStreamSynchronize(h.st));
+                auto t2 = std::chrono::high_resolution_clock::now();
+                ta += std::chrono::duration<double, std::milli>(t1 - t0).count(); tb += std::chrono::duration<double, std::milli>(t2 - t1).count();
+                CK(hipMemcpy(a8, da, 32, hipMemcpyDeviceToHost)); CK(hipMemcpy(b8, db, 32, hipMemcpyDeviceToHost));
+                for (int t = 0; t < 8; ++t) { same += a8[t] == b8[t]; ++tot; }
+            }
+            printf("温度 %.1f top_k %d top_p %.2f min_p %.2f：一致 %d/%d，旧 %.3f ms，新 %.3f ms（8 行）\n", c.t, c.k, c.p, c.mp, same, tot, ta / 300, tb / 300);
+        }
+        return 0;
+    }
     if (getenv("HON6_BENCH_STEP")) {
         int32_t in[TMAX], y[TMAX]; for (int i = 0; i < TMAX; ++i) in[i] = next;
         auto tm = [&](const char * name, auto fn) {

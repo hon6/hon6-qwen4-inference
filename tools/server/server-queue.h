@@ -50,6 +50,16 @@ private:
 public:
     ~server_queue() { worker_stop(); }
 
+    // hon6rt 多路：生成途中看有没有新任务在排队（有就让出）
+    bool has_pending() {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        for (const auto & t : queue_tasks) {   // 每步自动投的「继续」任务、查状态的任务不算
+            if (t.type != SERVER_TASK_TYPE_NEXT_RESPONSE && t.type != SERVER_TASK_TYPE_METRICS && t.type != SERVER_TASK_TYPE_SLOT_GET &&
+                t.type != SERVER_TASK_TYPE_GET_LORA) return true;
+        }
+        return false;
+    }
+
     // Add a new task to the end of the queue
     int post(server_task && task, bool front = false);
 

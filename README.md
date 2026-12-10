@@ -234,13 +234,13 @@ llama.cpp 读入 → 状态搬迁（~12ms） → hon6t 投机生成 + 采样 →
 ```bash
 cmake --build build -j --target llama-server hon6rt
 HON6_RT=$PWD/build/bin/libhon6rt.so HON6_MTP_TAIL=256 \
-./build/bin/llama-server -m q4-dense4.gguf -ngl 99 -c 131072 --parallel 1 -fa on --jinja \
+./build/bin/llama-server -m q4-dense4.gguf -ngl 99 -c 262144 --parallel 2 --no-kv-unified -fa on --jinja \
   -ctk f16 -ctv f16 -b 8192 -ub 8192 -ot per_layer_token_embd.weight=CPU --port 8093
 ```
 
 | 参数 | 说明 |
 |---|---|
-| `--parallel 1` | 单路（hon6t 只支持单路） |
+| `--parallel N --no-kv-unified` | 多路（2~4 路），`-c` 为各路之和；每路独立上下文 |
 | `HON6_RT=libhon6rt.so` | 投机解码库路径 |
 | `HON6_MTP_TAIL=256` | 仅补读最后 256 个位置的 MTP 层 KV，读入性能回到 ~3000 tok/s |
 
@@ -261,9 +261,30 @@ claude
 
 工具调用：llama-server 给工具调用加了严格语法约束，hon6t 每个 token 交出前先查语法，合法继续，不合法停下交回 llama.cpp。
 
+### 多路（2026-12-08）
+
+多路同时生成时，把每一路这一步要验证的 token 拼成一批，**权重只读一遍**（`forward_multi` / `hon6_decode_multi`）；每路的 KV 和 DeltaNet 状态分开。一步最多 16 行，按各路实时命中率分配猜词长度。
+
+- 采样换成直方图 + 候选集内核（`k_sample_k`），4 路时采样耗时降到原来的约 1/6；结果与旧内核逐位一致（`HON6_SAMP_OLD=1` 可切回）
+- 某一路结束时先返回结果，剩下的几路一起补读（一个 llama_batch），不互相等
+- 新请求到达会让出当前生成，进入 llama.cpp 读入后再合流
+
+合计速度（tok/s，每路 512 个，同机同模型）：
+
+| 场景 | 原版 llama.cpp | hon6 |
+|---|---|---|
+| 单路 写代码 / 写文章 / 采样 | 52 / 53 / 53 | 156 / 93 / 89 |
+| 2 路 | 83 / 82 / 79 | 156 / 127 / 100 |
+| 4 路 | 120 / 150 / 124 | 163 / 156 / 132 |
+
+到 4 路时每步约 8 行、约 40 ms，已经接近带宽上限，两边差距收窄。
+
+### Q8_0
+
+生成内核支持 Q8_0 的专家、稠密层和词表（`k_embed_q80`）。同机实测 Q8_0（55.9G）对比 Q4（44.4G）：Q4 生成快 34%~44%、读入快 28%~34%、显存少 11G；lm-evaluation-harness 六个题库 + Agent 33 题分数打平（详见实验记录）。
+
 ### 局限
 
-- 单路执行，不支持并发
 - 写文章生成约 84 tok/s（采样）：没有原文可照抄，MTP 连猜第 2 个词只有约 40% 能中；要再提升需像 halogen 那样训练能连续猜中多个词的草稿头
 
 ## 已知限制
