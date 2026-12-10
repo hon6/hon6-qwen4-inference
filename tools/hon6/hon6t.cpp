@@ -186,6 +186,7 @@ __global__ void k_mtp_shift(const int32_t * am, int32_t * tok, int32_t * pos, in
 
 #include "llama.h"
 #include <random>
+#include <stdexcept>
 #include <mutex>
 #include <ctime>
 #include "cpp-httplib/httplib.h"
@@ -327,26 +328,26 @@ struct Hon6T {
         eps = hp.f_norm_rms_eps; rope_base = hp.rope_freq_base_train;
         n_vocab = m.output->ne[1];
         for (int il = 0; il < n_layer; ++il) if (hp.is_ple(il)) ple_layer = il;
-        if (n_embd != NE || hc != HC || hc_lr + hc != LOS || n_ff != 512 || (int) hp.n_ff_shexp != n_ff) { fprintf(stderr, "hon6t：维度不符\n"); exit(1); }
+        if (n_embd != NE || hc != HC || hc_lr + hc != LOS || n_ff != 512 || (int) hp.n_ff_shexp != n_ff) { throw std::runtime_error("hon6t：维度不符（只支持千问4-35B-A3B）"); }
         // 生成内核按每超级块字节数在内核里选格式（q4_K/q5_K/q6_K/q8_0），dense4 与 Q4_K_XL 等混合配方都能跑
         for (int il = 0; il < n_layer; ++il) {
             const auto & L = m.layers[il];
             auto need = [&](const ggml_tensor * t, std::initializer_list<ggml_type> ok, const char * nm) {
                 if (!t) return;
                 for (ggml_type ty : ok) if (t->type == ty) return;
-                fprintf(stderr, "hon6t：第 %d 层 %s 是 %s，生成内核不支持\n", il, nm, ggml_type_name(t->type));
-                exit(1);
+                char b[160]; snprintf(b, sizeof b, "hon6t：第 %d 层 %s 是 %s，生成内核不支持", il, nm, ggml_type_name(t->type));
+                throw std::runtime_error(b);
             };
             const auto KQ = {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS};
             need(L.ffn_gate_exps, KQ, "ffn_gate_exps"); need(L.ffn_up_exps, KQ, "ffn_up_exps"); need(L.ffn_down_exps, KQ, "ffn_down_exps");
             need(L.ffn_down_shexp, KQ, "ffn_down_shexp"); need(L.hc_attn_up, KQ, "hc_attn_up"); need(L.hc_ffn_up, KQ, "hc_ffn_up");
-            if (L.ffn_gate_exps && L.ffn_up_exps && L.ffn_gate_exps->type != L.ffn_up_exps->type) { fprintf(stderr, "hon6t：第 %d 层 gate/up 格式不同\n", il); exit(1); }
+            if (L.ffn_gate_exps && L.ffn_up_exps && L.ffn_gate_exps->type != L.ffn_up_exps->type) { char b[96]; snprintf(b, sizeof b, "hon6t：第 %d 层 gate/up 格式不同", il); throw std::runtime_error(b); }
             // 可选的 k8_moe_gu（HON6_GU8）和 k9_moe_down（HON6_DS）仍写死 dense4 格式
             if ((L.ffn_gate_exps && L.ffn_gate_exps->type != GGML_TYPE_Q5_K) || (L.ffn_down_exps && L.ffn_down_exps->type != GGML_TYPE_Q6_K) ||
                 (L.ffn_down_shexp && L.ffn_down_shexp->type != GGML_TYPE_Q4_K)) dense4 = false;
         }
         if (!dense4) { gu8 = false; ds_ok = false; }
-        if (m.tok_embd->type != GGML_TYPE_Q4_K && m.tok_embd->type != GGML_TYPE_IQ4_NL && m.tok_embd->type != GGML_TYPE_Q8_0) { fprintf(stderr, "hon6t：词嵌入格式 %s 不支持\n", ggml_type_name(m.tok_embd->type)); exit(1); }
+        if (m.tok_embd->type != GGML_TYPE_Q4_K && m.tok_embd->type != GGML_TYPE_IQ4_NL && m.tok_embd->type != GGML_TYPE_Q8_0) { char b[96]; snprintf(b, sizeof b, "hon6t：词嵌入格式 %s 不支持", ggml_type_name(m.tok_embd->type)); throw std::runtime_error(b); }
         const bool has_mtp = (int) m.layers.size() > il_mtp && m.layers[il_mtp].nextn.eh_proj != nullptr;
         fprintf(stderr, "hon6t：%d 层 + MTP %s，上下文 %d\n", n_layer, has_mtp ? "有" : "无", n_ctx);
         if (!has_mtp) il_mtp = -1;

@@ -215,6 +215,31 @@ Experimental switches, off by default (tried, no gain, code kept): `HON6_LIF` (f
 | HON6_KP_T | Print indexer mask fill time |
 | HON6_NOGRAPH | Disable HIP graph (for profiling) |
 
+## Prebuilt package and Docker (no compiling)
+
+[Releases](https://github.com/hon6/hon6-qwen4-inference/releases) ship two forms, both only for AMD Ryzen AI Max+ 395 / 390 (gfx1151) on Linux x86_64. **No ROCm install needed.**
+
+**Tarball**:
+
+```bash
+tar xzf hon6-qwen4-v2026.12.10-gfx1151-linux-x64.tar.gz && cd hon6-qwen4-v2026.12.10-gfx1151-linux-x64
+./run-server.sh /path/to/qwen4-35b-a3b.gguf            # default 2 slots x 128K, port 8080
+NP=4 CTX=65536 PORT=8093 ./run-server.sh model.gguf   # 4 slots x 64K
+```
+
+**Docker image** (`hon6-qwen4-docker-*.tar.gz` in the release):
+
+```bash
+docker load -i hon6-qwen4-docker-v2026.12.10.tar.gz
+docker run -d --device /dev/kfd --device /dev/dri \
+  --group-add $(getent group video | cut -d: -f3) --group-add $(getent group render | cut -d: -f3) \
+  --security-opt seccomp=unconfined -p 8080:8080 -v /path/to/models:/models \
+  hon6/qwen4:latest /models/qwen4-35b-a3b.gguf
+```
+
+`NP`, `CTX`, `UB`, `PORT` env vars work the same; `-e HON6_RT=` disables hon6 generation and uses stock llama.cpp. Models other than Qwen4-35B-A3B fall back to llama.cpp automatically.
+Packaging script and Dockerfile live in `tools/hon6/release/`.
+
 ## Serving with llama-server (HON6_RT)
 
 hon6t was originally a benchmarking tool. It's now embedded in llama-server to function as a production service, supporting OpenAI and Anthropic interfaces and tool calling (compatible with Claude Code).

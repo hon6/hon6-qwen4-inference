@@ -215,6 +215,31 @@ echo 0 | sudo tee /proc/sys/vm/compaction_proactiveness
 | HON6_KP_T | 打印索引器掩码填充耗时 |
 | HON6_NOGRAPH | 关 HIP 图（剖析用） |
 
+## 预编译包与 Docker（不想自己编译）
+
+[Releases](https://github.com/hon6/hon6-qwen4-inference/releases) 提供两种，都只适用于 AMD Ryzen AI Max+ 395 / 390（gfx1151）+ Linux x86_64，**不用另装 ROCm**：
+
+**压缩包**：
+
+```bash
+tar xzf hon6-qwen4-v2026.12.10-gfx1151-linux-x64.tar.gz && cd hon6-qwen4-v2026.12.10-gfx1151-linux-x64
+./run-server.sh /path/to/qwen4-35b-a3b.gguf            # 默认 2 路 × 128K，端口 8080
+NP=4 CTX=65536 PORT=8093 ./run-server.sh model.gguf   # 4 路 × 64K
+```
+
+**Docker 镜像**（Release 里的 `hon6-qwen4-docker-*.tar.gz`）：
+
+```bash
+docker load -i hon6-qwen4-docker-v2026.12.10.tar.gz
+docker run -d --device /dev/kfd --device /dev/dri \
+  --group-add $(getent group video | cut -d: -f3) --group-add $(getent group render | cut -d: -f3) \
+  --security-opt seccomp=unconfined -p 8080:8080 -v /path/to/models:/models \
+  hon6/qwen4:latest /models/qwen4-35b-a3b.gguf
+```
+
+环境变量 `NP`、`CTX`、`UB`、`PORT` 同上；`-e HON6_RT=` 关掉 hon6 生成、走原版 llama.cpp。加载千问4-35B-A3B 以外的模型时自动退回 llama.cpp。
+打包脚本和 Dockerfile 在 `tools/hon6/release/`。
+
 ## 接入 llama-server（HON6_RT）
 
 hon6t 原来只是测速工具，不能直接当服务用。现已嵌入 llama-server，支持 OpenAI、Anthropic 两种接口和工具调用（可接 Claude Code）。

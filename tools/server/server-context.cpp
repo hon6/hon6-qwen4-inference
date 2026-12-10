@@ -55,7 +55,8 @@ struct hon6rt_api {
         gen_multi = (decltype(gen_multi)) dlsym(lib, "hon6rt_generate_multi");
         if (!create || !import_ || !gen || !fill) { LOG_ERR("hon6rt: 符号缺失\n"); return false; }
         h = create(llama_get_model(ctx), n_ctx);
-        LOG_INF("hon6rt: 已加载 %s，上下文 %d\n", path, n_ctx);
+        if (h) LOG_INF("hon6rt: 已加载 %s，上下文 %d\n", path, n_ctx);
+        else   LOG_WRN("hon6rt: 当前模型不支持，生成退回 llama.cpp\n");
         return h != nullptr;
     }
 };
